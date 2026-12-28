@@ -127,16 +127,29 @@ export default async function activate(orca) {
   const token = crypto.randomBytes(32).toString('hex');
   let cachedWorkspaces = [];
   let lastWorkspaceRefresh = 0;
-  // Also remember desktop workspace contexts observed via workspace.changed (covers paired remote runtimes if delivered)
   const observedById = new Map();
+  let currentWorkspaceId = '';
+  const workspaceWaiters = [];
+  const recentEvents = [];
 
-  // Keep status bar clean while letting statusBarItems keep this worker running automatically on Orca boot
   try {
     await orca.host.call('statusBar.update', { id: 'oi-bridge', visible: false });
   } catch { }
 
+  function matchesTarget(wsId, query) {
+    if (!wsId) return false;
+    const wt = typeof query.worktreeId === 'string' ? query.worktreeId : '';
+    const wn = typeof query.workspaceName === 'string' ? query.workspaceName : '';
+    if (wt && (wsId === wt || wsId.endsWith(wt))) return true;
+    const tp = normalizePath(extractPathFromWorktreeId(wt));
+    if (tp && normalizePath(extractPathFromWorktreeId(wsId)) === tp) return true;
+    if (wn && wsId.toLowerCase().includes('/' + wn.toLowerCase())) return true;
+    return false;
+  }
+
   function recordContext(ctx) {
     if (!ctx || !ctx.workspaceId) return;
+    currentWorkspaceId = ctx.workspaceId;
     observedById.set(ctx.workspaceId, {
       id: ctx.workspaceId,
       name: ctx.displayName || '',
@@ -144,7 +157,23 @@ export default async function activate(orca) {
       terminals: Array.isArray(ctx.terminals) ? ctx.terminals : [],
       seenAt: Date.now()
     });
+    recentEvents.push({ ts: Date.now(), id: ctx.workspaceId, name: ctx.displayName || '' });
+    if (recentEvents.length > 30) recentEvents.shift();
+
+    for (let i = workspaceWaiters.length - 1; i >= 0; i--) {
+      const w = workspaceWaiters[i];
+      if (matchesTarget(ctx.workspaceId, w.query)) {
+        workspaceWaiters.splice(i, 1);
+        w.resolve({ matched: true, workspaceId: ctx.workspaceId });
+      }
+    }
   }
+
+  // Read initial focused workspace
+  try {
+    const initCtx = await orca.host.call('workspace.readContext');
+    if (initCtx) recordContext(initCtx);
+  } catch { }
 
   async function refreshWorkspaces(force = false) {
     const now = Date.now();
@@ -204,9 +233,46 @@ export default async function activate(orca) {
       const list = await refreshWorkspaces(true);
       sendJson(res, 200, {
         ok: true,
+        currentWorkspaceId,
         workspaces: list,
-        observed: Array.from(observedById.values())
+        observed: Array.from(observedById.values()),
+        recentEvents
       });
+      return;
+    }
+
+    if (req.method === 'POST' && urlObj.pathname === '/wait-workspace') {
+      const t0 = Date.now();
+      try {
+        const body = await readJsonBody(req);
+        const timeoutMs = Math.max(100, Math.min(2500, Number(body.timeoutMs) || 1200));
+        if (matchesTarget(currentWorkspaceId, body)) {
+          sendJson(res, 200, { ok: true, matched: true, already: true, workspaceId: currentWorkspaceId, ms: 0 });
+          return;
+        }
+        const result = await new Promise((resolve) => {
+          const entry = { query: body, resolve: null };
+          const timer = setTimeout(() => {
+            const idx = workspaceWaiters.indexOf(entry);
+            if (idx >= 0) workspaceWaiters.splice(idx, 1);
+            resolve({ matched: false, workspaceId: currentWorkspaceId });
+          }, timeoutMs);
+          entry.resolve = (val) => {
+            clearTimeout(timer);
+            resolve(val);
+          };
+          workspaceWaiters.push(entry);
+        });
+        sendJson(res, 200, {
+          ok: true,
+          matched: result.matched,
+          already: false,
+          workspaceId: result.workspaceId,
+          ms: Date.now() - t0
+        });
+      } catch (err) {
+        sendJson(res, 500, { ok: false, error: err && err.message ? err.message : String(err), ms: Date.now() - t0 });
+      }
       return;
     }
 

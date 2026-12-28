@@ -666,21 +666,69 @@ namespace OiApp
             }).ConfigureAwait(false);
         }
 
+        private async Task<bool> WaitForWorkspaceViaBridgeAsync(AgentItem item, int timeoutMs)
+        {
+            int port;
+            string token;
+            if (!TryLoadBridgeEndpoint(out port, out token)) return false;
+
+            return await Task.Run(() =>
+            {
+                try
+                {
+                    var payload = new Dictionary<string, object>
+                    {
+                        { "worktreeId", item.WorktreeId ?? "" },
+                        { "workspaceName", item.Workspace ?? "" },
+                        { "timeoutMs", timeoutMs }
+                    };
+                    var ser = new JavaScriptSerializer();
+                    byte[] bodyBytes = Encoding.UTF8.GetBytes(ser.Serialize(payload));
+
+                    var req = (HttpWebRequest)WebRequest.Create(string.Format("http://127.0.0.1:{0}/wait-workspace", port));
+                    req.Method = "POST";
+                    req.Proxy = null;
+                    req.KeepAlive = true;
+                    req.Timeout = timeoutMs + 300;
+                    req.ReadWriteTimeout = timeoutMs + 300;
+                    req.ContentType = "application/json; charset=utf-8";
+                    req.ContentLength = bodyBytes.Length;
+                    req.Headers["X-Oi-Token"] = token;
+
+                    using (var reqStream = req.GetRequestStream())
+                    {
+                        reqStream.Write(bodyBytes, 0, bodyBytes.Length);
+                    }
+
+                    using (var resp = (HttpWebResponse)req.GetResponse())
+                    using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    {
+                        string text = sr.ReadToEnd();
+                        var resDict = ser.Deserialize<Dictionary<string, object>>(text);
+                        return resDict != null && GetBool(resDict, "matched");
+                    }
+                }
+                catch
+                {
+                    return false;
+                }
+            }).ConfigureAwait(false);
+        }
+
         public async Task<bool> FocusSessionAsync(AgentItem item)
         {
             if (item == null) return false;
             MarkItemSeen(item.UniqueKey);
 
-            // If Orca is already the active foreground window (because PanelWindow uses WS_EX_NOACTIVATE),
-            // do NOT call RaiseOrcaWindow / AttachThreadInput at all — eliminates window focus flicker completely.
+            string fgBefore = Win32Native.GetForegroundProcessName();
             bool orcaAlreadyActive = Win32Native.IsOrcaForegroundAndVisible();
             bool isRemote = item.EnvName != "local";
-            int fallbackMs = isRemote ? 950 : 350;
+            int fallbackMs = isRemote ? 1400 : 350;
             bool raised = orcaAlreadyActive;
             var fallbackCts = new CancellationTokenSource();
             if (!orcaAlreadyActive)
             {
-                Task.Run(async () =>
+                var unusedFallback = Task.Run(async () =>
                 {
                     try
                     {
@@ -688,7 +736,8 @@ namespace OiApp
                         if (!raised)
                         {
                             raised = true;
-                            Win32Native.RaiseOrcaWindow();
+                            bool rOk = Win32Native.RaiseOrcaWindow();
+                            Log(string.Format("raise-fallback env={0} ok={1} fgAfter={2}", item.EnvName, rOk, Win32Native.GetForegroundProcessName()));
                         }
                     }
                     catch { }
@@ -697,7 +746,7 @@ namespace OiApp
 
             try
             {
-                // Look up cached terminal handle (0ms) so bridge and CLI can both use it immediately
+                // Look up cached terminal handle (0ms)
                 TerminalCacheEntry cachedEntry = null;
                 string lookupKey = "";
                 string tabId = "";
@@ -717,21 +766,31 @@ namespace OiApp
                     }
                 }
 
-                // Fast Path 1: Local Orca companion bridge plugin (~5-20ms direct desktop switch)
-                bool bridged = await TryFocusViaBridgeAsync(item, cachedEntry != null ? cachedEntry.Handle : "").ConfigureAwait(false);
-                if (bridged)
+                // Fast Path 1: Local Orca companion bridge plugin (~5-15ms direct desktop switch for local runtime)
+                if (!isRemote)
                 {
-                    fallbackCts.Cancel();
-                    if (!raised)
+                    bool bridged = await TryFocusViaBridgeAsync(item, cachedEntry != null ? cachedEntry.Handle : "").ConfigureAwait(false);
+                    if (bridged)
                     {
-                        await Task.Delay(25).ConfigureAwait(false);
-                        raised = true;
-                        Win32Native.RaiseOrcaWindow();
+                        fallbackCts.Cancel();
+                        if (!raised)
+                        {
+                            await Task.Delay(25).ConfigureAwait(false);
+                            raised = true;
+                            bool rOk = Win32Native.RaiseOrcaWindow();
+                            Log(string.Format("raise-local ok={0} fgBefore={1} fgAfter={2}", rOk, fgBefore, Win32Native.GetForegroundProcessName()));
+                        }
+                        return true;
                     }
-                    return true;
                 }
 
                 // Path 2: Priority CLI express lane (bypasses background poll _cliGate)
+                // For remote envs, also arm oi-bridge's /wait-workspace watcher BEFORE firing CLI so we raise Orca
+                // only AFTER Orca Desktop actually paints the remote workspace (preventing old-tab flash).
+                Task<bool> wsWaitTask = (isRemote && !orcaAlreadyActive)
+                    ? WaitForWorkspaceViaBridgeAsync(item, 1250)
+                    : null;
+
                 if (item.Kind == "terminal" && !string.IsNullOrEmpty(lookupKey))
                 {
                     TerminalCacheEntry entry = cachedEntry;
@@ -766,18 +825,43 @@ namespace OiApp
                         var res = await RunOrcaJsonAsync(args.ToArray(), 5000, true).ConfigureAwait(false);
                         sw.Stop();
                         bool ok = res != null && GetBool(res, "ok");
-                        Log(string.Format("switch env={0} handle={1} ok={2} ms={3} cache={4} fg={5}", item.EnvName, entry.Handle, ok, sw.ElapsedMilliseconds, cacheHit, orcaAlreadyActive));
-                        fallbackCts.Cancel();
-                        if (ok)
+                        var resultDict = GetDict(res, "result");
+                        var focusDict = GetDict(resultDict, "focus");
+                        bool navigated = focusDict == null || GetBool(focusDict, "navigated");
+
+                        bool wsMatched = false;
+                        long wsWaitExtraMs = 0;
+                        if (ok && wsWaitTask != null)
                         {
-                            if (!raised)
-                            {
-                                await Task.Delay(35).ConfigureAwait(false);
-                                raised = true;
-                                Win32Native.RaiseOrcaWindow();
-                            }
-                            return true;
+                            var swWait = Stopwatch.StartNew();
+                            var done = await Task.WhenAny(wsWaitTask, Task.Delay(380)).ConfigureAwait(false);
+                            swWait.Stop();
+                            wsWaitExtraMs = swWait.ElapsedMilliseconds;
+                            if (done == wsWaitTask) wsMatched = wsWaitTask.Result;
                         }
+
+                        fallbackCts.Cancel();
+                        bool raiseOk = true;
+                        if (ok && !raised)
+                        {
+                            await Task.Delay(wsMatched ? 25 : 40).ConfigureAwait(false);
+                            raised = true;
+                            raiseOk = Win32Native.RaiseOrcaWindow();
+                        }
+
+                        // If Orca Desktop didn't navigate while occluded behind another app, retry switch once now that Orca is foreground
+                        if (ok && !navigated)
+                        {
+                            var retryRes = await RunOrcaJsonAsync(args.ToArray(), 5000, true).ConfigureAwait(false);
+                            var rDict = GetDict(retryRes, "result");
+                            var fDict = GetDict(rDict, "focus");
+                            bool retryNav = fDict == null || GetBool(fDict, "navigated");
+                            Log(string.Format("switch-retry env={0} nav={1}", item.EnvName, retryNav));
+                        }
+
+                        Log(string.Format("switch env={0} ok={1} nav={2} ms={3} wsMatch={4}(+{5}ms) cache={6} fgBefore={7} raiseOk={8} fgAfter={9}",
+                            item.EnvName, ok, navigated, sw.ElapsedMilliseconds, wsMatched, wsWaitExtraMs, cacheHit, fgBefore, raiseOk, Win32Native.GetForegroundProcessName()));
+                        if (ok) return true;
                     }
                 }
 
@@ -793,14 +877,16 @@ namespace OiApp
                     var sw = Stopwatch.StartNew();
                     var actRes = await RunOrcaJsonAsync(args.ToArray(), 5000, true).ConfigureAwait(false);
                     sw.Stop();
-                    Log(string.Format("activate env={0} worktree={1} ok={2} ms={3} fg={4}", item.EnvName, item.WorktreeId, actRes != null && GetBool(actRes, "ok"), sw.ElapsedMilliseconds, orcaAlreadyActive));
                     fallbackCts.Cancel();
+                    bool raiseOk = true;
                     if (!raised)
                     {
                         await Task.Delay(35).ConfigureAwait(false);
                         raised = true;
-                        Win32Native.RaiseOrcaWindow();
+                        raiseOk = Win32Native.RaiseOrcaWindow();
                     }
+                    Log(string.Format("activate env={0} ok={1} ms={2} fgBefore={3} raiseOk={4} fgAfter={5}",
+                        item.EnvName, actRes != null && GetBool(actRes, "ok"), sw.ElapsedMilliseconds, fgBefore, raiseOk, Win32Native.GetForegroundProcessName()));
                     return true;
                 }
             }

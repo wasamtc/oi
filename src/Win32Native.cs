@@ -12,10 +12,16 @@ namespace OiApp
         public const int WS_EX_TOPMOST = 0x00000008;
 
         public const int SW_RESTORE = 9;
+        public const int SW_SHOW = 5;
+        public const uint SWP_NOSIZE = 0x0001;
+        public const uint SWP_NOMOVE = 0x0002;
         public const uint SWP_NOACTIVATE = 0x0010;
         public const uint SWP_SHOWWINDOW = 0x0040;
         public const uint SWP_NOOWNERZORDER = 0x0200;
         public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        public static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
+        public const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
+        public const uint KEYEVENTF_KEYUP = 0x0002;
 
         [StructLayout(LayoutKind.Sequential)]
         public struct POINT
@@ -65,6 +71,12 @@ namespace OiApp
 
         [DllImport("user32.dll")]
         public static extern bool BringWindowToTop(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool AllowSetForegroundWindow(int dwProcessId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
 
         [DllImport("user32.dll")]
         public static extern short GetAsyncKeyState(int vKey);
@@ -234,6 +246,26 @@ namespace OiApp
             }
         }
 
+        public static string GetForegroundProcessName()
+        {
+            try
+            {
+                IntPtr fg = GetForegroundWindow();
+                if (fg == IntPtr.Zero) return "none";
+                uint pid;
+                GetWindowThreadProcessId(fg, out pid);
+                if (pid == 0) return "pid0";
+                using (var p = Process.GetProcessById((int)pid))
+                {
+                    return p.ProcessName;
+                }
+            }
+            catch
+            {
+                return "unknown";
+            }
+        }
+
         public static bool RaiseOrcaWindow()
         {
             try
@@ -245,30 +277,25 @@ namespace OiApp
 
                 IntPtr fg = GetForegroundWindow();
                 if (fg == target) return true;
-                uint fgPid;
-                uint fgThread = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out fgPid) : 0;
-                uint curThread = GetCurrentThreadId();
+
                 uint targetPid;
-                uint targetThread = GetWindowThreadProcessId(target, out targetPid);
+                GetWindowThreadProcessId(target, out targetPid);
+                if (targetPid != 0) AllowSetForegroundWindow((int)targetPid);
 
-                bool attachedFg = false;
-                bool attachedTarget = false;
-                try
+                // Atomic Z-order promotion above any non-topmost foreground app (e.g., Chrome)
+                // WITHOUT AttachThreadInput across Chromium/Electron processes or fake Alt keys.
+                SetWindowPos(target, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                SetWindowPos(target, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                BringWindowToTop(target);
+                SetForegroundWindow(target);
+
+                if (GetForegroundWindow() != target)
                 {
-                    if (fgThread != 0 && fgThread != curThread)
-                        attachedFg = AttachThreadInput(curThread, fgThread, true);
-                    if (targetThread != 0 && targetThread != curThread)
-                        attachedTarget = AttachThreadInput(curThread, targetThread, true);
-
-                    BringWindowToTop(target);
+                    SwitchToThisWindow(target, true);
                     SetForegroundWindow(target);
                 }
-                finally
-                {
-                    if (attachedTarget) AttachThreadInput(curThread, targetThread, false);
-                    if (attachedFg) AttachThreadInput(curThread, fgThread, false);
-                }
-                return true;
+
+                return GetForegroundWindow() == target;
             }
             catch
             {
