@@ -1,6 +1,7 @@
 # User settings & runtime logs
 settings.json
 oi.log
+.orca/
 
 # Compiled binaries & build artifacts
 oi.exe

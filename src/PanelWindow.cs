@@ -95,12 +95,12 @@ namespace OiApp
             Background = Brushes.Transparent;
             Topmost = true;
             ShowInTaskbar = false;
-            ShowActivated = true;
+            ShowActivated = false;
             ResizeMode = ResizeMode.NoResize;
             SizeToContent = SizeToContent.Manual;
             SnapsToDevicePixels = true;
             UseLayoutRounding = true;
-            Focusable = true;
+            Focusable = false;
             FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI");
 
             _scaleTf = new ScaleTransform(0.94, 0.94);
@@ -135,7 +135,8 @@ namespace OiApp
             SourceInitialized += (s, e) =>
             {
                 IntPtr hwnd = new WindowInteropHelper(this).Handle;
-                Win32Native.SetToolWindowStyle(hwnd, false);
+                // Keep WS_EX_NOACTIVATE so opening/closing oi NEVER steals focus from Orca or causes window flicker
+                Win32Native.SetToolWindowStyle(hwnd, true);
             };
 
             Deactivated += (s, e) =>
@@ -197,6 +198,16 @@ namespace OiApp
             if (nCode >= 0 && _isOpen && !_isClosingAnim)
             {
                 int msg = wParam.ToInt32();
+                if (msg == Win32Native.WM_XBUTTONDOWN)
+                {
+                    int xBtn = (Marshal.ReadInt32(lParam, 8) >> 16) & 0xFFFF;
+                    if (xBtn == 1)
+                    {
+                        Dispatcher.BeginInvoke(new Action(() => CloseAnimated()));
+                        return Win32Native.CallNextHookEx(_mouseHookId, nCode, wParam, lParam);
+                    }
+                }
+
                 if (msg == Win32Native.WM_LBUTTONDOWN ||
                     msg == Win32Native.WM_RBUTTONDOWN ||
                     msg == Win32Native.WM_MBUTTONDOWN ||
@@ -268,10 +279,6 @@ namespace OiApp
             else Visibility = Visibility.Visible;
 
             island.SetPanelActiveVisual(true);
-            IntPtr panelHwnd = new WindowInteropHelper(this).Handle;
-            if (panelHwnd != IntPtr.Zero) Win32Native.ForceForegroundWindow(panelHwnd);
-            Activate();
-            Focus();
             InstallOutsideClickHook();
 
             // Run pure GPU 60fps composition entrance animation on next render frame
@@ -642,31 +649,18 @@ namespace OiApp
                     ((TextBlock)statePill.Child).Text = "切换中…";
                 }
 
-                // Close smoothly right as the tab switch completes (bounded so the panel never feels stuck)
-                bool closed = false;
-                Action triggerClose = () =>
+                // Trigger focus immediately (bridge ~10ms, or priority CLI fallback)
+                var unused = _manager.Service.FocusSessionAsync(item);
+
+                // Keep crisp 70ms click highlight, then smoothly glide panel away so it never
+                // freezes on screen or clashes with Orca repainting underneath.
+                var closeTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(70) };
+                closeTimer.Tick += (ts, te) =>
                 {
-                    if (closed) return;
-                    closed = true;
+                    closeTimer.Stop();
                     CloseAnimated();
                 };
-
-                var maxWait = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(item.EnvName != "local" ? 650 : 90) };
-                maxWait.Tick += (ts, te) =>
-                {
-                    maxWait.Stop();
-                    triggerClose();
-                };
-                maxWait.Start();
-
-                _manager.Service.FocusSessionAsync(item).ContinueWith(t =>
-                {
-                    Dispatcher.BeginInvoke(new Action(() =>
-                    {
-                        maxWait.Stop();
-                        triggerClose();
-                    }));
-                });
+                closeTimer.Start();
             };
 
             var grid = new Grid();

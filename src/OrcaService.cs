@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -18,8 +19,14 @@ namespace OiApp
         private readonly SemaphoreSlim _cliGate = new SemaphoreSlim(3, 3);
 
         private List<string> _remoteEnvs = new List<string>();
+        private Dictionary<string, string> _envIds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private DateTime _lastHostRefreshUtc = DateTime.MinValue;
         private DateTime _lastTerminalRefreshUtc = DateTime.MinValue;
+
+        private readonly object _bridgeLock = new object();
+        private DateTime _bridgeFileMtimeUtc = DateTime.MinValue;
+        private int _bridgePort = 0;
+        private string _bridgeToken = "";
 
         private readonly Dictionary<string, string> _prevStates = new Dictionary<string, string>();
         private readonly Dictionary<string, DateTime> _completedAtUtc = new Dictionary<string, DateTime>();
@@ -289,8 +296,13 @@ namespace OiApp
                     if (hostJson != null)
                     {
                         _lastHostRefreshUtc = nowUtc;
-                        var envs = ParseConnectedEnvironments(hostJson);
-                        lock (_lock) { _remoteEnvs = envs; }
+                        Dictionary<string, string> envIds;
+                        var envs = ParseConnectedEnvironments(hostJson, out envIds);
+                        lock (_lock)
+                        {
+                            _remoteEnvs = envs;
+                            _envIds = envIds;
+                        }
                     }
                     else if (_lastHostRefreshUtc == DateTime.MinValue)
                     {
@@ -531,88 +543,240 @@ namespace OiApp
             catch { }
         }
 
+        private bool TryLoadBridgeEndpoint(out int port, out string token)
+        {
+            port = 0;
+            token = "";
+            try
+            {
+                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string bridgePath = Path.Combine(localAppData, "oi", "bridge.json");
+                if (!File.Exists(bridgePath)) return false;
+
+                DateTime mtime = File.GetLastWriteTimeUtc(bridgePath);
+                lock (_bridgeLock)
+                {
+                    if (mtime == _bridgeFileMtimeUtc && _bridgePort > 0 && !string.IsNullOrEmpty(_bridgeToken))
+                    {
+                        port = _bridgePort;
+                        token = _bridgeToken;
+                        return true;
+                    }
+                }
+
+                string raw = File.ReadAllText(bridgePath, Encoding.UTF8);
+                var ser = new JavaScriptSerializer();
+                var dict = ser.Deserialize<Dictionary<string, object>>(raw);
+                if (dict == null) return false;
+                int p = (int)GetLong(dict, "port");
+                string t = GetString(dict, "token");
+                if (p <= 0 || string.IsNullOrEmpty(t)) return false;
+
+                lock (_bridgeLock)
+                {
+                    _bridgeFileMtimeUtc = mtime;
+                    _bridgePort = p;
+                    _bridgeToken = t;
+                }
+                port = p;
+                token = t;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private async Task<bool> TryFocusViaBridgeAsync(AgentItem item, string terminalHandle)
+        {
+            int port;
+            string token;
+            if (!TryLoadBridgeEndpoint(out port, out token)) return false;
+
+            string envId = "";
+            lock (_lock)
+            {
+                _envIds.TryGetValue(item.EnvName ?? "", out envId);
+            }
+
+            return await Task.Run(() =>
+            {
+                var sw = Stopwatch.StartNew();
+                try
+                {
+                    var payload = new Dictionary<string, object>
+                    {
+                        { "worktreeId", item.WorktreeId ?? "" },
+                        { "envName", item.EnvName ?? "" },
+                        { "envId", envId ?? "" },
+                        { "workspaceName", item.Workspace ?? "" },
+                        { "title", item.Title ?? "" },
+                        { "kind", item.Kind ?? "" },
+                        { "terminalHandle", terminalHandle ?? "" },
+                        { "paneKey", item.PaneKey ?? "" }
+                    };
+                    var ser = new JavaScriptSerializer();
+                    byte[] bodyBytes = Encoding.UTF8.GetBytes(ser.Serialize(payload));
+
+                    var req = (HttpWebRequest)WebRequest.Create(string.Format("http://127.0.0.1:{0}/focus", port));
+                    req.Method = "POST";
+                    req.Proxy = null;
+                    req.KeepAlive = true;
+                    req.Timeout = 450;
+                    req.ReadWriteTimeout = 450;
+                    req.ContentType = "application/json; charset=utf-8";
+                    req.ContentLength = bodyBytes.Length;
+                    req.Headers["X-Oi-Token"] = token;
+
+                    using (var reqStream = req.GetRequestStream())
+                    {
+                        reqStream.Write(bodyBytes, 0, bodyBytes.Length);
+                    }
+
+                    using (var resp = (HttpWebResponse)req.GetResponse())
+                    using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    {
+                        string text = sr.ReadToEnd();
+                        sw.Stop();
+                        var resDict = ser.Deserialize<Dictionary<string, object>>(text);
+                        if (resDict != null && GetBool(resDict, "ok"))
+                        {
+                            Log(string.Format("bridge env={0} method={1} ms={2}", item.EnvName, GetString(resDict, "method"), sw.ElapsedMilliseconds));
+                            return true;
+                        }
+                    }
+                }
+                catch (WebException wex)
+                {
+                    sw.Stop();
+                    var httpResp = wex.Response as HttpWebResponse;
+                    if (httpResp == null)
+                    {
+                        // Connection failed (bridge restarted or closed); clear cached port so next call re-reads bridge.json
+                        lock (_bridgeLock)
+                        {
+                            _bridgeFileMtimeUtc = DateTime.MinValue;
+                            _bridgePort = 0;
+                        }
+                    }
+                }
+                catch { }
+                return false;
+            }).ConfigureAwait(false);
+        }
+
         public async Task<bool> FocusSessionAsync(AgentItem item)
         {
             if (item == null) return false;
             MarkItemSeen(item.UniqueKey);
 
-            // Switch target tab FIRST on a priority express lane (bypassing background poll _cliGate),
-            // then raise Orca once ready. Remote envs take ~360ms, so use 950ms fallback for remote
-            // vs 350ms for local to avoid raising Orca while it still shows the previous tab.
+            // If Orca is already the active foreground window (because PanelWindow uses WS_EX_NOACTIVATE),
+            // do NOT call RaiseOrcaWindow / AttachThreadInput at all — eliminates window focus flicker completely.
+            bool orcaAlreadyActive = Win32Native.IsOrcaForegroundAndVisible();
             bool isRemote = item.EnvName != "local";
             int fallbackMs = isRemote ? 950 : 350;
-            bool raised = false;
+            bool raised = orcaAlreadyActive;
             var fallbackCts = new CancellationTokenSource();
-            var fallbackTask = Task.Run(async () =>
+            if (!orcaAlreadyActive)
             {
-                try
+                Task.Run(async () =>
                 {
-                    await Task.Delay(fallbackMs, fallbackCts.Token).ConfigureAwait(false);
-                    if (!raised)
+                    try
                     {
-                        raised = true;
-                        Win32Native.RaiseOrcaWindow();
+                        await Task.Delay(fallbackMs, fallbackCts.Token).ConfigureAwait(false);
+                        if (!raised)
+                        {
+                            raised = true;
+                            Win32Native.RaiseOrcaWindow();
+                        }
                     }
-                }
-                catch { }
-            });
+                    catch { }
+                });
+            }
 
             try
             {
+                // Look up cached terminal handle (0ms) so bridge and CLI can both use it immediately
+                TerminalCacheEntry cachedEntry = null;
+                string lookupKey = "";
+                string tabId = "";
+                string leafId = "";
                 if (item.Kind == "terminal" && !string.IsNullOrEmpty(item.PaneKey))
                 {
                     string[] parts = item.PaneKey.Split(':');
                     if (parts.Length == 2)
                     {
-                        string lookupKey = item.EnvName + ":" + parts[0] + ":" + parts[1];
-                        TerminalCacheEntry entry = null;
+                        tabId = parts[0];
+                        leafId = parts[1];
+                        lookupKey = item.EnvName + ":" + tabId + ":" + leafId;
                         lock (_lock)
                         {
-                            _terminalByPane.TryGetValue(lookupKey, out entry);
+                            _terminalByPane.TryGetValue(lookupKey, out cachedEntry);
                         }
-                        bool cacheHit = entry != null;
+                    }
+                }
 
-                        if (entry == null)
+                // Fast Path 1: Local Orca companion bridge plugin (~5-20ms direct desktop switch)
+                bool bridged = await TryFocusViaBridgeAsync(item, cachedEntry != null ? cachedEntry.Handle : "").ConfigureAwait(false);
+                if (bridged)
+                {
+                    fallbackCts.Cancel();
+                    if (!raised)
+                    {
+                        await Task.Delay(25).ConfigureAwait(false);
+                        raised = true;
+                        Win32Native.RaiseOrcaWindow();
+                    }
+                    return true;
+                }
+
+                // Path 2: Priority CLI express lane (bypasses background poll _cliGate)
+                if (item.Kind == "terminal" && !string.IsNullOrEmpty(lookupKey))
+                {
+                    TerminalCacheEntry entry = cachedEntry;
+                    bool cacheHit = entry != null;
+
+                    if (entry == null)
+                    {
+                        var fresh = await FetchEnvTerminalsAsync(item.EnvName, true).ConfigureAwait(false);
+                        if (fresh != null)
                         {
-                            var fresh = await FetchEnvTerminalsAsync(item.EnvName, true).ConfigureAwait(false);
-                            if (fresh != null)
+                            entry = fresh.FirstOrDefault(t => t.TabId == tabId && t.LeafId == leafId);
+                            if (entry != null)
                             {
-                                entry = fresh.FirstOrDefault(t => t.TabId == parts[0] && t.LeafId == parts[1]);
-                                if (entry != null)
-                                {
-                                    lock (_lock) { _terminalByPane[lookupKey] = entry; }
-                                }
+                                lock (_lock) { _terminalByPane[lookupKey] = entry; }
                             }
                         }
+                    }
 
-                        if (entry != null && !string.IsNullOrEmpty(entry.Handle))
+                    if (entry != null && !string.IsNullOrEmpty(entry.Handle))
+                    {
+                        var args = new List<string> { "terminal", "switch" };
+                        if (isRemote)
                         {
-                            var args = new List<string> { "terminal", "switch" };
-                            if (isRemote)
-                            {
-                                args.Add("--environment");
-                                args.Add(item.EnvName);
-                            }
-                            args.Add("--terminal");
-                            args.Add(entry.Handle);
-                            args.Add("--json");
+                            args.Add("--environment");
+                            args.Add(item.EnvName);
+                        }
+                        args.Add("--terminal");
+                        args.Add(entry.Handle);
+                        args.Add("--json");
 
-                            var sw = Stopwatch.StartNew();
-                            var res = await RunOrcaJsonAsync(args.ToArray(), 5000, true).ConfigureAwait(false);
-                            sw.Stop();
-                            bool ok = res != null && GetBool(res, "ok");
-                            Log(string.Format("switch env={0} handle={1} ok={2} ms={3} cache={4}", item.EnvName, entry.Handle, ok, sw.ElapsedMilliseconds, cacheHit));
-                            fallbackCts.Cancel();
-                            if (ok)
+                        var sw = Stopwatch.StartNew();
+                        var res = await RunOrcaJsonAsync(args.ToArray(), 5000, true).ConfigureAwait(false);
+                        sw.Stop();
+                        bool ok = res != null && GetBool(res, "ok");
+                        Log(string.Format("switch env={0} handle={1} ok={2} ms={3} cache={4} fg={5}", item.EnvName, entry.Handle, ok, sw.ElapsedMilliseconds, cacheHit, orcaAlreadyActive));
+                        fallbackCts.Cancel();
+                        if (ok)
+                        {
+                            if (!raised)
                             {
-                                if (!raised)
-                                {
-                                    await Task.Delay(35).ConfigureAwait(false);
-                                    raised = true;
-                                    Win32Native.RaiseOrcaWindow();
-                                }
-                                return true;
+                                await Task.Delay(35).ConfigureAwait(false);
+                                raised = true;
+                                Win32Native.RaiseOrcaWindow();
                             }
+                            return true;
                         }
                     }
                 }
@@ -629,7 +793,7 @@ namespace OiApp
                     var sw = Stopwatch.StartNew();
                     var actRes = await RunOrcaJsonAsync(args.ToArray(), 5000, true).ConfigureAwait(false);
                     sw.Stop();
-                    Log(string.Format("activate env={0} worktree={1} ok={2} ms={3}", item.EnvName, item.WorktreeId, actRes != null && GetBool(actRes, "ok"), sw.ElapsedMilliseconds));
+                    Log(string.Format("activate env={0} worktree={1} ok={2} ms={3} fg={4}", item.EnvName, item.WorktreeId, actRes != null && GetBool(actRes, "ok"), sw.ElapsedMilliseconds, orcaAlreadyActive));
                     fallbackCts.Cancel();
                     if (!raised)
                     {
@@ -739,9 +903,10 @@ namespace OiApp
             return list;
         }
 
-        private static List<string> ParseConnectedEnvironments(Dictionary<string, object> dict)
+        private static List<string> ParseConnectedEnvironments(Dictionary<string, object> dict, out Dictionary<string, string> envIds)
         {
             var envs = new List<string>();
+            envIds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var result = GetDict(dict, "result");
             var hosts = GetList(result, "hosts");
             if (hosts == null) return envs;
@@ -765,6 +930,11 @@ namespace OiApp
                 if (GetString(h, "kind") == "environment")
                 {
                     string name = GetString(h, "name");
+                    string id = GetString(h, "id");
+                    if (!string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(id))
+                    {
+                        envIds[name] = id;
+                    }
                     if (!string.IsNullOrEmpty(name) && (connectedSsh.Count == 0 || connectedSsh.Contains(name)))
                     {
                         if (!envs.Contains(name)) envs.Add(name);

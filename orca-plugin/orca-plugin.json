@@ -1,0 +1,35 @@
+{
+  "manifestVersion": 2,
+  "id": "oi-bridge",
+  "name": "oi Bridge",
+  "version": "1.0.0",
+  "description": "Local zero-latency workspace and terminal focus bridge for the oi desktop Dynamic Island.",
+  "license": "MIT",
+  "execution": "trusted-worker",
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "main": "index.mjs",
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    }
+  ],
+  "contributes": {
+    "events": [
+      {
+        "on": "workspace.changed"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "oi-bridge",
+        "text": "oi",
+        "tooltip": "oi Bridge active"
+      }
+    ]
+  }
+}

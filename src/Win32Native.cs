@@ -198,11 +198,10 @@ namespace OiApp
             SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, flags);
         }
 
-        public static bool RaiseOrcaWindow()
+        public static IntPtr FindOrcaMainWindow()
         {
             try
             {
-                IntPtr target = IntPtr.Zero;
                 Process[] procs = Process.GetProcessesByName("Orca");
                 foreach (Process p in procs)
                 {
@@ -210,12 +209,36 @@ namespace OiApp
                     {
                         if (p.MainWindowHandle != IntPtr.Zero)
                         {
-                            target = p.MainWindowHandle;
-                            break;
+                            return p.MainWindowHandle;
                         }
                     }
                     catch { }
                 }
+            }
+            catch { }
+            return IntPtr.Zero;
+        }
+
+        public static bool IsOrcaForegroundAndVisible()
+        {
+            try
+            {
+                IntPtr target = FindOrcaMainWindow();
+                if (target == IntPtr.Zero) return false;
+                if (IsIconic(target)) return false;
+                return GetForegroundWindow() == target;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool RaiseOrcaWindow()
+        {
+            try
+            {
+                IntPtr target = FindOrcaMainWindow();
                 if (target == IntPtr.Zero) return false;
 
                 if (IsIconic(target)) ShowWindow(target, SW_RESTORE);

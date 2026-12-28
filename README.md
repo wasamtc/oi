@@ -14,7 +14,7 @@ A lightweight, zero-dependency Windows Dynamic Island & edge status bar for **Or
   * 多显示器同步显示，且每块显示器独立记住自己的摆放位置。
 * **丝滑交互与一键直达**：
   * 点击胶囊仅触发独立透明面板（纯 GPU 60fps 缩放淡入滑出，胶囊本身原地不动、绝不闪烁）。
-  * 点击任意会话条目，后台先执行 `orca terminal switch --environment <env>` 切好目标远程标签页后再唤起 Orca 窗口，一步直达不闪旧页。
+  * 展开面板全程使用 `WS_EX_NOACTIVATE`（绝不抢夺 Orca 窗口焦点、杜绝标题栏与远端页面切换闪烁），点击任意会话条目自动优先通过本地伴生插件或独立优先通道无缝直达，点面板外任意区域自动丝滑收回。
 * **克制而显眼的视觉提醒**：
   * 实时展示 **待确认（琥珀）**、**运行中（绿）** 与 **最近 5 分钟内完成（天蓝）**。
   * 任务完成或需要确认时，胶囊亮色呼吸 + 贴边弹出可点击直达的醒目提示横幅（约 9–12 秒），搭配可静音的轻量双音提示铃。
@@ -56,6 +56,15 @@ cd oi
 * 运行配置文件自动保存在同目录 `settings.json`（绿色便携，不污染系统目录）。
 * 右键系统托盘图标可一键勾选 **开机自动启动**、切换尺寸、静音或测试提醒效果。
 
+### 可选：安装 Orca 伴生桥接插件（`oi-bridge`，极速跳转）
+
+`orca-plugin/` 目录提供了一个极简的官方 Orca 伴生插件（仅需 `workspace:read` + `workspace:write` 权限，仅在本机 `127.0.0.1` 带随机令牌通信），安装后点击本机和桌面已感知的会话可通过 Orca 桌面端直通接口毫秒级切换（未安装时自动无缝回退到 `orca` CLI）：
+
+```powershell
+orca plugin dev load .\orca-plugin
+# 按输出提示的 fingerprint 确认授权后执行 --approve 即可
+```
+
 ---
 
 ## 目录结构 / Project Structure
@@ -63,6 +72,7 @@ cd oi
 ```text
 oi/
 ├── build.ps1                      # 使用 Windows 内置 csc.exe 一键编译 oi.exe
+├── orca-plugin/                   # 可选 Orca 伴生插件（本地 127.0.0.1 极速焦点桥接）
 ├── src/
 │   ├── Program.cs                 # 应用入口、多屏管理、系统托盘与开机自启
 │   ├── Models.cs                  # 数据模型、尺寸预设与 settings.json 持久化
