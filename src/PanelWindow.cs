@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
@@ -31,6 +33,11 @@ namespace OiApp
         private int _animToken = 0;
         private DateTime _lastClosedUtc = DateTime.MinValue;
         private DateTime _lastOpenedUtc = DateTime.MinValue;
+
+        // Low-level mouse hook installed ONLY while PanelWindow is open so clicking
+        // anywhere outside reliably collapses the panel even if Windows skips Deactivated.
+        private Win32Native.LowLevelKeyboardProc _mouseProc;
+        private IntPtr _mouseHookId = IntPtr.Zero;
 
         // Pre-frozen brushes matching IslandWindow
         private static readonly Brush OuterRimBg = MakeBrush("#52000000");
@@ -155,6 +162,77 @@ namespace OiApp
                     CloseAnimated();
                 }
             };
+
+            Closed += (s, e) => UninstallOutsideClickHook();
+        }
+
+        private void InstallOutsideClickHook()
+        {
+            if (_mouseHookId != IntPtr.Zero) return;
+            try
+            {
+                _mouseProc = OutsideMouseHookCallback;
+                using (var curProc = Process.GetCurrentProcess())
+                using (var curMod = curProc.MainModule)
+                {
+                    IntPtr hMod = Win32Native.GetModuleHandle(curMod != null ? curMod.ModuleName : null);
+                    _mouseHookId = Win32Native.SetWindowsHookEx(Win32Native.WH_MOUSE_LL, _mouseProc, hMod, 0);
+                }
+            }
+            catch { }
+        }
+
+        private void UninstallOutsideClickHook()
+        {
+            if (_mouseHookId != IntPtr.Zero)
+            {
+                try { Win32Native.UnhookWindowsHookEx(_mouseHookId); } catch { }
+                _mouseHookId = IntPtr.Zero;
+            }
+        }
+
+        private IntPtr OutsideMouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && _isOpen && !_isClosingAnim)
+            {
+                int msg = wParam.ToInt32();
+                if (msg == Win32Native.WM_LBUTTONDOWN ||
+                    msg == Win32Native.WM_RBUTTONDOWN ||
+                    msg == Win32Native.WM_MBUTTONDOWN ||
+                    msg == Win32Native.WM_XBUTTONDOWN)
+                {
+                    if ((DateTime.UtcNow - _lastOpenedUtc).TotalMilliseconds > 140)
+                    {
+                        int clickX = Marshal.ReadInt32(lParam);
+                        int clickY = Marshal.ReadInt32(lParam, 4);
+
+                        bool insidePanel = false;
+                        IntPtr hwnd = new WindowInteropHelper(this).Handle;
+                        if (hwnd != IntPtr.Zero)
+                        {
+                            Win32Native.RECT r;
+                            if (Win32Native.GetWindowRect(hwnd, out r))
+                            {
+                                insidePanel = (clickX >= r.Left && clickX <= r.Right && clickY >= r.Top && clickY <= r.Bottom);
+                            }
+                        }
+
+                        bool insideAnchorPill = false;
+                        if (!insidePanel && _anchorIsland != null)
+                        {
+                            var pr = _anchorIsland.GetPillPixelRect();
+                            insideAnchorPill = (clickX >= pr.Left && clickX <= pr.Right && clickY >= pr.Top && clickY <= pr.Bottom);
+                        }
+
+                        // Clicking outside both panel & pill closes smoothly without swallowing the user's click
+                        if (!insidePanel && !insideAnchorPill)
+                        {
+                            Dispatcher.BeginInvoke(new Action(() => CloseAnimated()));
+                        }
+                    }
+                }
+            }
+            return Win32Native.CallNextHookEx(_mouseHookId, nCode, wParam, lParam);
         }
 
         public void OpenFor(IslandWindow island, SnapshotState snap)
@@ -192,6 +270,7 @@ namespace OiApp
             if (panelHwnd != IntPtr.Zero) Win32Native.ForceForegroundWindow(panelHwnd);
             Activate();
             Focus();
+            InstallOutsideClickHook();
 
             // Run pure GPU 60fps composition entrance animation on next render frame
             Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(() =>
@@ -215,6 +294,7 @@ namespace OiApp
             _isClosingAnim = true;
             _lastClosedUtc = DateTime.UtcNow;
             int token = ++_animToken;
+            UninstallOutsideClickHook();
 
             if (_anchorIsland != null) _anchorIsland.SetPanelActiveVisual(false);
 
@@ -252,6 +332,7 @@ namespace OiApp
             _animToken++;
             _isOpen = false;
             _isClosingAnim = false;
+            UninstallOutsideClickHook();
             if (_anchorIsland != null) _anchorIsland.SetPanelActiveVisual(false);
             StopAnimations();
             if (IsVisible) Visibility = Visibility.Hidden;
