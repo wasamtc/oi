@@ -221,6 +221,7 @@ namespace OiApp
                 if (IsIconic(target)) ShowWindow(target, SW_RESTORE);
 
                 IntPtr fg = GetForegroundWindow();
+                if (fg == target) return true;
                 uint fgPid;
                 uint fgThread = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out fgPid) : 0;
                 uint curThread = GetCurrentThreadId();

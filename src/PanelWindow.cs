@@ -30,6 +30,7 @@ namespace OiApp
         private string _lastSig = "";
         private bool _isOpen = false;
         private bool _isClosingAnim = false;
+        private bool _isSwitching = false;
         private int _animToken = 0;
         private DateTime _lastClosedUtc = DateTime.MinValue;
         private DateTime _lastOpenedUtc = DateTime.MinValue;
@@ -241,6 +242,7 @@ namespace OiApp
             _lastSnapshot = snap ?? new SnapshotState();
             _isOpen = true;
             _isClosingAnim = false;
+            _isSwitching = false;
             _lastOpenedUtc = DateTime.UtcNow;
             _lastSig = "";
 
@@ -316,6 +318,7 @@ namespace OiApp
                 if (token != _animToken) return;
                 _isOpen = false;
                 _isClosingAnim = false;
+                _isSwitching = false;
                 StopAnimations();
                 Visibility = Visibility.Hidden;
             };
@@ -332,6 +335,7 @@ namespace OiApp
             _animToken++;
             _isOpen = false;
             _isClosingAnim = false;
+            _isSwitching = false;
             UninstallOutsideClickHook();
             if (_anchorIsland != null) _anchorIsland.SetPanelActiveVisual(false);
             StopAnimations();
@@ -341,7 +345,7 @@ namespace OiApp
         public void UpdateSnapshot(SnapshotState snap, bool force)
         {
             _lastSnapshot = snap ?? new SnapshotState();
-            if (!_isOpen || _isClosingAnim) return;
+            if (!_isOpen || _isClosingAnim || _isSwitching) return;
 
             string sig = ComputeSig(_lastSnapshot);
             if (!force && sig == _lastSig) return;
@@ -627,7 +631,8 @@ namespace OiApp
             card.MouseLeave += (s, e) => card.Background = baseBg;
             card.MouseLeftButtonUp += (s, e) =>
             {
-                if (_isClosingAnim) return;
+                if (_isClosingAnim || _isSwitching) return;
+                _isSwitching = true;
                 e.Handled = true;
 
                 card.Background = BtnActiveBg;
@@ -637,15 +642,31 @@ namespace OiApp
                     ((TextBlock)statePill.Child).Text = "切换中…";
                 }
 
-                var unused = _manager.Service.FocusSessionAsync(item);
-
-                var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(70) };
-                timer.Tick += (ts, te) =>
+                // Close smoothly right as the tab switch completes (bounded so the panel never feels stuck)
+                bool closed = false;
+                Action triggerClose = () =>
                 {
-                    timer.Stop();
+                    if (closed) return;
+                    closed = true;
                     CloseAnimated();
                 };
-                timer.Start();
+
+                var maxWait = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(item.EnvName != "local" ? 650 : 90) };
+                maxWait.Tick += (ts, te) =>
+                {
+                    maxWait.Stop();
+                    triggerClose();
+                };
+                maxWait.Start();
+
+                _manager.Service.FocusSessionAsync(item).ContinueWith(t =>
+                {
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        maxWait.Stop();
+                        triggerClose();
+                    }));
+                });
             };
 
             var grid = new Grid();

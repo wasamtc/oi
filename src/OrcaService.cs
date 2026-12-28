@@ -460,19 +460,39 @@ namespace OiApp
 
                 lock (_lock) { _lastEmittedSnapshot = snap; }
 
-                if (activeEnvs.Count > 0 &&
-                    ((nowUtc - _lastTerminalRefreshUtc).TotalSeconds >= 30 || _lastTerminalRefreshUtc == DateTime.MinValue))
-                {
-                    _lastTerminalRefreshUtc = nowUtc;
-                    await RefreshTerminalsAsync(activeEnvs.ToList());
-                }
-
                 EmitSnapshot(snap);
 
                 if (newAlertKind != AlertKind.None)
                 {
                     var alertHandler = AlertTriggered;
                     if (alertHandler != null) alertHandler(newAlertKind, newAlertText, newAlertTarget);
+                }
+
+                var envsNeedingCache = new HashSet<string>();
+                lock (_lock)
+                {
+                    foreach (var it in visibleItems)
+                    {
+                        if (it.Kind == "terminal" && !string.IsNullOrEmpty(it.PaneKey))
+                        {
+                            string[] parts = it.PaneKey.Split(':');
+                            if (parts.Length == 2 && !_terminalByPane.ContainsKey(it.EnvName + ":" + parts[0] + ":" + parts[1]))
+                            {
+                                envsNeedingCache.Add(it.EnvName);
+                            }
+                        }
+                    }
+                }
+
+                if (activeEnvs.Count > 0 &&
+                    ((nowUtc - _lastTerminalRefreshUtc).TotalSeconds >= 30 || _lastTerminalRefreshUtc == DateTime.MinValue))
+                {
+                    _lastTerminalRefreshUtc = nowUtc;
+                    await RefreshTerminalsAsync(activeEnvs.ToList());
+                }
+                else if (envsNeedingCache.Count > 0)
+                {
+                    await RefreshTerminalsAsync(envsNeedingCache.ToList());
                 }
             }
             catch { }
@@ -516,15 +536,18 @@ namespace OiApp
             if (item == null) return false;
             MarkItemSeen(item.UniqueKey);
 
-            // Switch target tab FIRST, then raise Orca once ready (with a 350ms fallback raise)
-            // so the user lands directly on the target page without an old-tab flash.
+            // Switch target tab FIRST on a priority express lane (bypassing background poll _cliGate),
+            // then raise Orca once ready. Remote envs take ~360ms, so use 950ms fallback for remote
+            // vs 350ms for local to avoid raising Orca while it still shows the previous tab.
+            bool isRemote = item.EnvName != "local";
+            int fallbackMs = isRemote ? 950 : 350;
             bool raised = false;
             var fallbackCts = new CancellationTokenSource();
             var fallbackTask = Task.Run(async () =>
             {
                 try
                 {
-                    await Task.Delay(350, fallbackCts.Token).ConfigureAwait(false);
+                    await Task.Delay(fallbackMs, fallbackCts.Token).ConfigureAwait(false);
                     if (!raised)
                     {
                         raised = true;
@@ -547,10 +570,11 @@ namespace OiApp
                         {
                             _terminalByPane.TryGetValue(lookupKey, out entry);
                         }
+                        bool cacheHit = entry != null;
 
                         if (entry == null)
                         {
-                            var fresh = await FetchEnvTerminalsAsync(item.EnvName).ConfigureAwait(false);
+                            var fresh = await FetchEnvTerminalsAsync(item.EnvName, true).ConfigureAwait(false);
                             if (fresh != null)
                             {
                                 entry = fresh.FirstOrDefault(t => t.TabId == parts[0] && t.LeafId == parts[1]);
@@ -564,7 +588,7 @@ namespace OiApp
                         if (entry != null && !string.IsNullOrEmpty(entry.Handle))
                         {
                             var args = new List<string> { "terminal", "switch" };
-                            if (item.EnvName != "local")
+                            if (isRemote)
                             {
                                 args.Add("--environment");
                                 args.Add(item.EnvName);
@@ -573,16 +597,17 @@ namespace OiApp
                             args.Add(entry.Handle);
                             args.Add("--json");
 
-                            var res = await RunOrcaJsonAsync(args.ToArray(), 5000).ConfigureAwait(false);
+                            var sw = Stopwatch.StartNew();
+                            var res = await RunOrcaJsonAsync(args.ToArray(), 5000, true).ConfigureAwait(false);
+                            sw.Stop();
                             bool ok = res != null && GetBool(res, "ok");
-                            Log(string.Format("switch env={0} handle={1} ok={2}", item.EnvName, entry.Handle, ok));
+                            Log(string.Format("switch env={0} handle={1} ok={2} ms={3} cache={4}", item.EnvName, entry.Handle, ok, sw.ElapsedMilliseconds, cacheHit));
                             fallbackCts.Cancel();
                             if (ok)
                             {
-                                // Brief settle so Orca finishes painting the newly active tab before surfacing
                                 if (!raised)
                                 {
-                                    await Task.Delay(45).ConfigureAwait(false);
+                                    await Task.Delay(35).ConfigureAwait(false);
                                     raised = true;
                                     Win32Native.RaiseOrcaWindow();
                                 }
@@ -595,18 +620,20 @@ namespace OiApp
                 if (!string.IsNullOrEmpty(item.WorktreeId))
                 {
                     var args = new List<string> { "worktree", "activate", "--worktree", "id:" + item.WorktreeId };
-                    if (item.EnvName != "local")
+                    if (isRemote)
                     {
                         args.Add("--environment");
                         args.Add(item.EnvName);
                     }
                     args.Add("--json");
-                    var actRes = await RunOrcaJsonAsync(args.ToArray(), 5000).ConfigureAwait(false);
-                    Log(string.Format("activate env={0} worktree={1} ok={2}", item.EnvName, item.WorktreeId, actRes != null && GetBool(actRes, "ok")));
+                    var sw = Stopwatch.StartNew();
+                    var actRes = await RunOrcaJsonAsync(args.ToArray(), 5000, true).ConfigureAwait(false);
+                    sw.Stop();
+                    Log(string.Format("activate env={0} worktree={1} ok={2} ms={3}", item.EnvName, item.WorktreeId, actRes != null && GetBool(actRes, "ok"), sw.ElapsedMilliseconds));
                     fallbackCts.Cancel();
                     if (!raised)
                     {
-                        await Task.Delay(45).ConfigureAwait(false);
+                        await Task.Delay(35).ConfigureAwait(false);
                         raised = true;
                         Win32Native.RaiseOrcaWindow();
                     }
@@ -678,13 +705,13 @@ namespace OiApp
             return new EnvPollResult { Ok = true, Items = items };
         }
 
-        private async Task<List<TerminalCacheEntry>> FetchEnvTerminalsAsync(string envName)
+        private async Task<List<TerminalCacheEntry>> FetchEnvTerminalsAsync(string envName, bool bypassGate = false)
         {
             var args = envName == "local"
                 ? new[] { "terminal", "list", "--json" }
                 : new[] { "terminal", "list", "--environment", envName, "--json" };
 
-            var dict = await RunOrcaJsonAsync(args, 5000);
+            var dict = await RunOrcaJsonAsync(args, 5000, bypassGate);
             if (dict == null || !GetBool(dict, "ok")) return null;
 
             var list = new List<TerminalCacheEntry>();
@@ -747,9 +774,9 @@ namespace OiApp
             return envs;
         }
 
-        private async Task<Dictionary<string, object>> RunOrcaJsonAsync(string[] args, int timeoutMs)
+        private async Task<Dictionary<string, object>> RunOrcaJsonAsync(string[] args, int timeoutMs, bool bypassGate = false)
         {
-            await _cliGate.WaitAsync().ConfigureAwait(false);
+            if (!bypassGate) await _cliGate.WaitAsync().ConfigureAwait(false);
             try
             {
                 return await Task.Run(() =>
@@ -795,7 +822,7 @@ namespace OiApp
             }
             finally
             {
-                _cliGate.Release();
+                if (!bypassGate) _cliGate.Release();
             }
         }
 
