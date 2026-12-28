@@ -1,0 +1,820 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+
+namespace OiApp
+{
+    public class OrcaService
+    {
+        private readonly string _orcaBin;
+        private readonly AppSettings _settings;
+        private readonly object _lock = new object();
+        private readonly SemaphoreSlim _cliGate = new SemaphoreSlim(3, 3);
+
+        private List<string> _remoteEnvs = new List<string>();
+        private DateTime _lastHostRefreshUtc = DateTime.MinValue;
+        private DateTime _lastTerminalRefreshUtc = DateTime.MinValue;
+
+        private readonly Dictionary<string, string> _prevStates = new Dictionary<string, string>();
+        private readonly Dictionary<string, DateTime> _completedAtUtc = new Dictionary<string, DateTime>();
+        private readonly HashSet<string> _unreadAlerts = new HashSet<string>();
+        private readonly Dictionary<string, long> _dismissedDone = new Dictionary<string, long>();
+        private Dictionary<string, TerminalCacheEntry> _terminalByPane = new Dictionary<string, TerminalCacheEntry>();
+
+        private AlertKind _activeAlert = AlertKind.None;
+        private string _alertSummary = "";
+        private AgentItem _alertTarget = null;
+        private DateTime _alertExpiresUtc = DateTime.MinValue;
+        private SnapshotState _lastEmittedSnapshot = new SnapshotState();
+        private bool _initialized = false;
+        private int _pollRunning = 0;
+
+        public event Action<SnapshotState> SnapshotUpdated;
+        public event Action<AlertKind, string, AgentItem> AlertTriggered;
+
+        public OrcaService(AppSettings settings)
+        {
+            _settings = settings;
+            _orcaBin = ResolveOrcaBin();
+            Log("oi started; orcaBin=" + _orcaBin);
+        }
+
+        private static void Log(string msg)
+        {
+            try
+            {
+                string logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "oi.log");
+                string line = string.Format("[{0:yyyy-MM-dd HH:mm:ss}] {1}{2}", DateTime.Now, msg, Environment.NewLine);
+                if (File.Exists(logPath) && new FileInfo(logPath).Length > 256 * 1024)
+                {
+                    File.WriteAllText(logPath, line, new UTF8Encoding(false));
+                }
+                else
+                {
+                    File.AppendAllText(logPath, line, new UTF8Encoding(false));
+                }
+            }
+            catch { }
+        }
+
+        private static string ResolveOrcaBin()
+        {
+            string envCmd = Environment.GetEnvironmentVariable("ORCA_CLI_COMMAND");
+            if (!string.IsNullOrEmpty(envCmd) && File.Exists(envCmd)) return envCmd;
+
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string candidate = Path.Combine(localAppData, "Programs", "orca", "resources", "bin", "orca.exe");
+            if (File.Exists(candidate)) return candidate;
+            return "orca.exe";
+        }
+
+        public void DismissActiveAlert()
+        {
+            SnapshotState snapCopy = null;
+            lock (_lock)
+            {
+                if (_alertTarget != null) _unreadAlerts.Remove(_alertTarget.UniqueKey);
+                _activeAlert = AlertKind.None;
+                _alertSummary = "";
+                _alertTarget = null;
+                _alertExpiresUtc = DateTime.MinValue;
+                snapCopy = CloneSnapshotWithCurrentAlert(_lastEmittedSnapshot);
+            }
+            EmitSnapshot(snapCopy);
+        }
+
+        public void TriggerTestAlert(AlertKind kind)
+        {
+            SnapshotState snapCopy = null;
+            AgentItem target = null;
+            string summary;
+            lock (_lock)
+            {
+                if (_lastEmittedSnapshot != null && _lastEmittedSnapshot.Items != null && _lastEmittedSnapshot.Items.Count > 0)
+                {
+                    target = _lastEmittedSnapshot.Items[0];
+                }
+                string label = target != null
+                    ? string.Format("[{0}] {1}", target.HostLabel, target.DisplayTitle)
+                    : "[remote-dev] 示例任务";
+                summary = kind == AlertKind.Attention
+                    ? label + " 等待确认"
+                    : label + " 已完成";
+
+                _activeAlert = kind;
+                _alertSummary = summary;
+                _alertTarget = target;
+                _alertExpiresUtc = DateTime.UtcNow.AddSeconds(9);
+                snapCopy = CloneSnapshotWithCurrentAlert(_lastEmittedSnapshot);
+            }
+            EmitSnapshot(snapCopy);
+            var alertHandler = AlertTriggered;
+            if (alertHandler != null) alertHandler(kind, summary, target);
+        }
+
+        public bool CheckAlertExpiry()
+        {
+            SnapshotState snapCopy = null;
+            lock (_lock)
+            {
+                if (_activeAlert != AlertKind.None && DateTime.UtcNow > _alertExpiresUtc)
+                {
+                    _activeAlert = AlertKind.None;
+                    _alertSummary = "";
+                    _alertTarget = null;
+                    snapCopy = CloneSnapshotWithCurrentAlert(_lastEmittedSnapshot);
+                }
+            }
+            if (snapCopy != null)
+            {
+                EmitSnapshot(snapCopy);
+                return true;
+            }
+            return false;
+        }
+
+        private SnapshotState CloneSnapshotWithCurrentAlert(SnapshotState src)
+        {
+            if (src == null) src = new SnapshotState();
+            return new SnapshotState
+            {
+                Items = src.Items ?? new List<AgentItem>(),
+                WorkingCount = src.WorkingCount,
+                AttentionCount = src.AttentionCount,
+                DoneCount = src.DoneCount,
+                ConnectedRemoteCount = src.ConnectedRemoteCount,
+                ConnectedRemoteNames = src.ConnectedRemoteNames ?? new List<string>(),
+                ActiveAlert = _activeAlert,
+                AlertSummary = _alertSummary,
+                AlertTarget = _alertTarget,
+                OrcaReachable = src.OrcaReachable
+            };
+        }
+
+        private void EmitSnapshot(SnapshotState snap)
+        {
+            var handler = SnapshotUpdated;
+            if (handler != null) handler(snap);
+        }
+
+        public void DismissDoneItem(AgentItem item)
+        {
+            if (item == null) return;
+            lock (_lock)
+            {
+                _dismissedDone[item.UniqueKey] = item.UpdatedAtMs;
+                _unreadAlerts.Remove(item.UniqueKey);
+                if (_alertTarget != null && _alertTarget.UniqueKey == item.UniqueKey)
+                {
+                    _activeAlert = AlertKind.None;
+                    _alertSummary = "";
+                    _alertTarget = null;
+                }
+            }
+            TriggerPollNow();
+        }
+
+        public void ClearAllDoneItems(IEnumerable<AgentItem> currentItems)
+        {
+            lock (_lock)
+            {
+                if (currentItems != null)
+                {
+                    foreach (var it in currentItems)
+                    {
+                        if (it.StateKind == AgentStateKind.DoneRecent)
+                        {
+                            _dismissedDone[it.UniqueKey] = it.UpdatedAtMs;
+                            _unreadAlerts.Remove(it.UniqueKey);
+                        }
+                    }
+                }
+                if (_activeAlert == AlertKind.Done)
+                {
+                    _activeAlert = AlertKind.None;
+                    _alertSummary = "";
+                    _alertTarget = null;
+                }
+            }
+            TriggerPollNow();
+        }
+
+        public void MarkItemSeen(string uniqueKey)
+        {
+            if (string.IsNullOrEmpty(uniqueKey)) return;
+            SnapshotState snapCopy = null;
+            lock (_lock)
+            {
+                _unreadAlerts.Remove(uniqueKey);
+                if (_alertTarget != null && _alertTarget.UniqueKey == uniqueKey)
+                {
+                    _activeAlert = AlertKind.None;
+                    _alertSummary = "";
+                    _alertTarget = null;
+                    snapCopy = CloneSnapshotWithCurrentAlert(_lastEmittedSnapshot);
+                }
+                else if (_unreadAlerts.Count == 0 && _activeAlert != AlertKind.None)
+                {
+                    _activeAlert = AlertKind.None;
+                    _alertSummary = "";
+                    _alertTarget = null;
+                    snapCopy = CloneSnapshotWithCurrentAlert(_lastEmittedSnapshot);
+                }
+            }
+            if (snapCopy != null) EmitSnapshot(snapCopy);
+        }
+
+        public void TriggerPollNow()
+        {
+            if (Volatile.Read(ref _pollRunning) != 0) return;
+            Task.Run(() => PollOnceAsync());
+        }
+
+        public async Task PollOnceAsync()
+        {
+            if (Interlocked.CompareExchange(ref _pollRunning, 1, 0) != 0) return;
+            try
+            {
+                DateTime nowUtc = DateTime.UtcNow;
+                long nowMs = (long)(nowUtc - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
+
+                bool orcaReachable = true;
+                if ((nowUtc - _lastHostRefreshUtc).TotalSeconds >= 20 || _lastHostRefreshUtc == DateTime.MinValue)
+                {
+                    var hostJson = await RunOrcaJsonAsync(new[] { "host", "list", "--json" }, 4500);
+                    if (hostJson != null)
+                    {
+                        _lastHostRefreshUtc = nowUtc;
+                        var envs = ParseConnectedEnvironments(hostJson);
+                        lock (_lock) { _remoteEnvs = envs; }
+                    }
+                    else if (_lastHostRefreshUtc == DateTime.MinValue)
+                    {
+                        orcaReachable = false;
+                    }
+                }
+
+                List<string> envsCopy;
+                lock (_lock) { envsCopy = new List<string>(_remoteEnvs); }
+
+                var tasks = new List<Task<EnvPollResult>>();
+                tasks.Add(PollEnvAgentsAsync("local"));
+                foreach (string env in envsCopy)
+                {
+                    tasks.Add(PollEnvAgentsAsync(env));
+                }
+
+                var results = await Task.WhenAll(tasks);
+
+                bool anyOk = false;
+                var allRawItems = new List<AgentItem>();
+                foreach (var r in results)
+                {
+                    if (r.Ok) anyOk = true;
+                    if (r.Items != null) allRawItems.AddRange(r.Items);
+                }
+                if (!anyOk) orcaReachable = false;
+
+                int retentionMin = _settings.DoneRetentionMinutes > 0 ? _settings.DoneRetentionMinutes : 15;
+                long retentionMs = (long)retentionMin * 60L * 1000L;
+
+                AlertKind newAlertKind = AlertKind.None;
+                string newAlertText = "";
+                AgentItem newAlertTarget = null;
+
+                var visibleItems = new List<AgentItem>();
+                var activeEnvs = new HashSet<string>();
+
+                lock (_lock)
+                {
+                    var currentKeys = new HashSet<string>();
+                    foreach (var item in allRawItems)
+                    {
+                        currentKeys.Add(item.UniqueKey);
+                        string prevState;
+                        bool hadPrev = _prevStates.TryGetValue(item.UniqueKey, out prevState);
+                        _prevStates[item.UniqueKey] = item.RawState;
+
+                        if (item.RawState == "working")
+                        {
+                            item.StateKind = AgentStateKind.Working;
+                            _dismissedDone.Remove(item.UniqueKey);
+                            _unreadAlerts.Remove(item.UniqueKey);
+                            _completedAtUtc.Remove(item.UniqueKey);
+                            item.IsUnreadAlert = false;
+                            visibleItems.Add(item);
+                            activeEnvs.Add(item.EnvName);
+                        }
+                        else if (item.RawState == "waiting" || item.RawState == "blocked")
+                        {
+                            item.StateKind = AgentStateKind.NeedsAttention;
+                            _dismissedDone.Remove(item.UniqueKey);
+                            if (_initialized && (!hadPrev || (prevState != "waiting" && prevState != "blocked")))
+                            {
+                                _unreadAlerts.Add(item.UniqueKey);
+                                newAlertKind = AlertKind.Attention;
+                                newAlertText = string.Format("[{0}] {1} 等待确认", item.HostLabel, item.DisplayTitle);
+                                newAlertTarget = item;
+                            }
+                            item.IsUnreadAlert = _unreadAlerts.Contains(item.UniqueKey);
+                            visibleItems.Add(item);
+                            activeEnvs.Add(item.EnvName);
+                        }
+                        else
+                        {
+                            item.StateKind = AgentStateKind.DoneRecent;
+
+                            bool justFinished = _initialized && hadPrev &&
+                                (prevState == "working" || prevState == "waiting" || prevState == "blocked");
+                            if (justFinished)
+                            {
+                                _completedAtUtc[item.UniqueKey] = nowUtc;
+                                _unreadAlerts.Add(item.UniqueKey);
+                                _dismissedDone.Remove(item.UniqueKey);
+                                if (newAlertKind != AlertKind.Attention)
+                                {
+                                    newAlertKind = AlertKind.Done;
+                                    newAlertText = string.Format("[{0}] {1} 已完成", item.HostLabel, item.DisplayTitle);
+                                    newAlertTarget = item;
+                                }
+                            }
+
+                            long dismissedTs;
+                            if (_dismissedDone.TryGetValue(item.UniqueKey, out dismissedTs))
+                            {
+                                if (item.UpdatedAtMs <= dismissedTs) continue;
+                                _dismissedDone.Remove(item.UniqueKey);
+                            }
+
+                            bool withinWindow = false;
+                            DateTime observedDone;
+                            if (_completedAtUtc.TryGetValue(item.UniqueKey, out observedDone))
+                            {
+                                withinWindow = (nowUtc - observedDone).TotalMinutes <= retentionMin;
+                            }
+                            else if (item.UpdatedAtMs > 0)
+                            {
+                                long ageMs = nowMs - item.UpdatedAtMs;
+                                withinWindow = ageMs >= -60000 && ageMs <= retentionMs;
+                            }
+
+                            if (withinWindow)
+                            {
+                                item.IsUnreadAlert = _unreadAlerts.Contains(item.UniqueKey);
+                                visibleItems.Add(item);
+                                activeEnvs.Add(item.EnvName);
+                            }
+                        }
+                    }
+
+                    var staleKeys = _prevStates.Keys.Where(k => !currentKeys.Contains(k)).ToList();
+                    foreach (var k in staleKeys)
+                    {
+                        _prevStates.Remove(k);
+                        _unreadAlerts.Remove(k);
+                        _completedAtUtc.Remove(k);
+                    }
+
+                    if (newAlertKind != AlertKind.None)
+                    {
+                        _activeAlert = newAlertKind;
+                        _alertSummary = newAlertText;
+                        _alertTarget = newAlertTarget;
+                        _alertExpiresUtc = nowUtc.AddSeconds(newAlertKind == AlertKind.Attention ? 12 : 9);
+                        Log("alert kind=" + newAlertKind + " summary=" + newAlertText);
+                    }
+                    else if (_activeAlert != AlertKind.None && nowUtc > _alertExpiresUtc)
+                    {
+                        _activeAlert = AlertKind.None;
+                        _alertSummary = "";
+                        _alertTarget = null;
+                    }
+
+                    _initialized = true;
+                }
+
+                visibleItems.Sort((a, b) =>
+                {
+                    int c = ((int)a.StateKind).CompareTo((int)b.StateKind);
+                    if (c != 0) return c;
+                    return b.UpdatedAtMs.CompareTo(a.UpdatedAtMs);
+                });
+
+                var snap = new SnapshotState
+                {
+                    Items = visibleItems,
+                    AttentionCount = visibleItems.Count(x => x.StateKind == AgentStateKind.NeedsAttention),
+                    WorkingCount = visibleItems.Count(x => x.StateKind == AgentStateKind.Working),
+                    DoneCount = visibleItems.Count(x => x.StateKind == AgentStateKind.DoneRecent),
+                    ConnectedRemoteCount = envsCopy.Count,
+                    ConnectedRemoteNames = envsCopy,
+                    ActiveAlert = _activeAlert,
+                    AlertSummary = _alertSummary,
+                    AlertTarget = _alertTarget,
+                    OrcaReachable = orcaReachable
+                };
+
+                lock (_lock) { _lastEmittedSnapshot = snap; }
+
+                if (activeEnvs.Count > 0 &&
+                    ((nowUtc - _lastTerminalRefreshUtc).TotalSeconds >= 30 || _lastTerminalRefreshUtc == DateTime.MinValue))
+                {
+                    _lastTerminalRefreshUtc = nowUtc;
+                    await RefreshTerminalsAsync(activeEnvs.ToList());
+                }
+
+                EmitSnapshot(snap);
+
+                if (newAlertKind != AlertKind.None)
+                {
+                    var alertHandler = AlertTriggered;
+                    if (alertHandler != null) alertHandler(newAlertKind, newAlertText, newAlertTarget);
+                }
+            }
+            catch { }
+            finally
+            {
+                Interlocked.Exchange(ref _pollRunning, 0);
+            }
+        }
+
+        private async Task RefreshTerminalsAsync(List<string> targetEnvs)
+        {
+            try
+            {
+                var tasks = new List<Task<List<TerminalCacheEntry>>>();
+                foreach (string env in targetEnvs)
+                {
+                    tasks.Add(FetchEnvTerminalsAsync(env));
+                }
+                var lists = await Task.WhenAll(tasks);
+                lock (_lock)
+                {
+                    foreach (var list in lists)
+                    {
+                        if (list == null) continue;
+                        foreach (var t in list)
+                        {
+                            if (!string.IsNullOrEmpty(t.TabId) && !string.IsNullOrEmpty(t.LeafId))
+                            {
+                                string key = t.EnvName + ":" + t.TabId + ":" + t.LeafId;
+                                _terminalByPane[key] = t;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public async Task<bool> FocusSessionAsync(AgentItem item)
+        {
+            if (item == null) return false;
+            MarkItemSeen(item.UniqueKey);
+
+            // Switch target tab FIRST, then raise Orca once ready (with a 350ms fallback raise)
+            // so the user lands directly on the target page without an old-tab flash.
+            bool raised = false;
+            var fallbackCts = new CancellationTokenSource();
+            var fallbackTask = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(350, fallbackCts.Token).ConfigureAwait(false);
+                    if (!raised)
+                    {
+                        raised = true;
+                        Win32Native.RaiseOrcaWindow();
+                    }
+                }
+                catch { }
+            });
+
+            try
+            {
+                if (item.Kind == "terminal" && !string.IsNullOrEmpty(item.PaneKey))
+                {
+                    string[] parts = item.PaneKey.Split(':');
+                    if (parts.Length == 2)
+                    {
+                        string lookupKey = item.EnvName + ":" + parts[0] + ":" + parts[1];
+                        TerminalCacheEntry entry = null;
+                        lock (_lock)
+                        {
+                            _terminalByPane.TryGetValue(lookupKey, out entry);
+                        }
+
+                        if (entry == null)
+                        {
+                            var fresh = await FetchEnvTerminalsAsync(item.EnvName).ConfigureAwait(false);
+                            if (fresh != null)
+                            {
+                                entry = fresh.FirstOrDefault(t => t.TabId == parts[0] && t.LeafId == parts[1]);
+                                if (entry != null)
+                                {
+                                    lock (_lock) { _terminalByPane[lookupKey] = entry; }
+                                }
+                            }
+                        }
+
+                        if (entry != null && !string.IsNullOrEmpty(entry.Handle))
+                        {
+                            var args = new List<string> { "terminal", "switch" };
+                            if (item.EnvName != "local")
+                            {
+                                args.Add("--environment");
+                                args.Add(item.EnvName);
+                            }
+                            args.Add("--terminal");
+                            args.Add(entry.Handle);
+                            args.Add("--json");
+
+                            var res = await RunOrcaJsonAsync(args.ToArray(), 5000).ConfigureAwait(false);
+                            bool ok = res != null && GetBool(res, "ok");
+                            Log(string.Format("switch env={0} handle={1} ok={2}", item.EnvName, entry.Handle, ok));
+                            fallbackCts.Cancel();
+                            if (ok)
+                            {
+                                // Brief settle so Orca finishes painting the newly active tab before surfacing
+                                if (!raised)
+                                {
+                                    await Task.Delay(45).ConfigureAwait(false);
+                                    raised = true;
+                                    Win32Native.RaiseOrcaWindow();
+                                }
+                                return true;
+                            }
+                        }
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(item.WorktreeId))
+                {
+                    var args = new List<string> { "worktree", "activate", "--worktree", "id:" + item.WorktreeId };
+                    if (item.EnvName != "local")
+                    {
+                        args.Add("--environment");
+                        args.Add(item.EnvName);
+                    }
+                    args.Add("--json");
+                    var actRes = await RunOrcaJsonAsync(args.ToArray(), 5000).ConfigureAwait(false);
+                    Log(string.Format("activate env={0} worktree={1} ok={2}", item.EnvName, item.WorktreeId, actRes != null && GetBool(actRes, "ok")));
+                    fallbackCts.Cancel();
+                    if (!raised)
+                    {
+                        await Task.Delay(45).ConfigureAwait(false);
+                        raised = true;
+                        Win32Native.RaiseOrcaWindow();
+                    }
+                    return true;
+                }
+            }
+            catch { }
+            finally
+            {
+                fallbackCts.Cancel();
+                fallbackCts.Dispose();
+                if (!raised)
+                {
+                    raised = true;
+                    Win32Native.RaiseOrcaWindow();
+                }
+            }
+            return false;
+        }
+
+        private class EnvPollResult
+        {
+            public bool Ok;
+            public List<AgentItem> Items;
+        }
+
+        private async Task<EnvPollResult> PollEnvAgentsAsync(string envName)
+        {
+            var args = envName == "local"
+                ? new[] { "agent", "list", "--json" }
+                : new[] { "agent", "list", "--environment", envName, "--json" };
+
+            var dict = await RunOrcaJsonAsync(args, 5000);
+            if (dict == null || !GetBool(dict, "ok")) return new EnvPollResult { Ok = false };
+
+            var items = new List<AgentItem>();
+            var result = GetDict(dict, "result");
+            var agents = GetList(result, "agents");
+            if (agents != null)
+            {
+                DateTime nowUtc = DateTime.UtcNow;
+                foreach (var obj in agents)
+                {
+                    var a = obj as Dictionary<string, object>;
+                    if (a == null) continue;
+                    string sid = GetString(a, "orcaSessionId");
+                    if (string.IsNullOrEmpty(sid)) continue;
+
+                    string rawState = GetString(a, "state").ToLowerInvariant();
+                    if (string.IsNullOrEmpty(rawState)) rawState = "done";
+
+                    items.Add(new AgentItem
+                    {
+                        UniqueKey = envName + ":" + sid,
+                        EnvName = envName,
+                        OrcaSessionId = sid,
+                        Kind = GetString(a, "kind"),
+                        AgentName = GetString(a, "agent"),
+                        RawState = rawState,
+                        Workspace = GetString(a, "workspace"),
+                        Title = GetString(a, "title"),
+                        WorktreeId = GetString(a, "worktreeId"),
+                        PaneKey = GetString(a, "paneKey"),
+                        UpdatedAtMs = GetLong(a, "updatedAt"),
+                        LastChangedUtc = nowUtc
+                    });
+                }
+            }
+            return new EnvPollResult { Ok = true, Items = items };
+        }
+
+        private async Task<List<TerminalCacheEntry>> FetchEnvTerminalsAsync(string envName)
+        {
+            var args = envName == "local"
+                ? new[] { "terminal", "list", "--json" }
+                : new[] { "terminal", "list", "--environment", envName, "--json" };
+
+            var dict = await RunOrcaJsonAsync(args, 5000);
+            if (dict == null || !GetBool(dict, "ok")) return null;
+
+            var list = new List<TerminalCacheEntry>();
+            var result = GetDict(dict, "result");
+            var terms = GetList(result, "terminals");
+            if (terms != null)
+            {
+                foreach (var obj in terms)
+                {
+                    var t = obj as Dictionary<string, object>;
+                    if (t == null) continue;
+                    string handle = GetString(t, "handle");
+                    if (string.IsNullOrEmpty(handle)) continue;
+                    list.Add(new TerminalCacheEntry
+                    {
+                        EnvName = envName,
+                        Handle = handle,
+                        TabId = GetString(t, "tabId"),
+                        LeafId = GetString(t, "leafId"),
+                        WorktreeId = GetString(t, "worktreeId"),
+                        WorktreePath = GetString(t, "worktreePath")
+                    });
+                }
+            }
+            return list;
+        }
+
+        private static List<string> ParseConnectedEnvironments(Dictionary<string, object> dict)
+        {
+            var envs = new List<string>();
+            var result = GetDict(dict, "result");
+            var hosts = GetList(result, "hosts");
+            if (hosts == null) return envs;
+
+            var connectedSsh = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var obj in hosts)
+            {
+                var h = obj as Dictionary<string, object>;
+                if (h == null) continue;
+                if (GetString(h, "kind") == "ssh" && GetBool(h, "connected"))
+                {
+                    string name = GetString(h, "name");
+                    if (!string.IsNullOrEmpty(name)) connectedSsh.Add(name);
+                }
+            }
+
+            foreach (var obj in hosts)
+            {
+                var h = obj as Dictionary<string, object>;
+                if (h == null) continue;
+                if (GetString(h, "kind") == "environment")
+                {
+                    string name = GetString(h, "name");
+                    if (!string.IsNullOrEmpty(name) && (connectedSsh.Count == 0 || connectedSsh.Contains(name)))
+                    {
+                        if (!envs.Contains(name)) envs.Add(name);
+                    }
+                }
+            }
+            return envs;
+        }
+
+        private async Task<Dictionary<string, object>> RunOrcaJsonAsync(string[] args, int timeoutMs)
+        {
+            await _cliGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                return await Task.Run(() =>
+                {
+                    try
+                    {
+                        var psi = new ProcessStartInfo
+                        {
+                            FileName = _orcaBin,
+                            Arguments = BuildArgs(args),
+                            UseShellExecute = false,
+                            RedirectStandardOutput = true,
+                            RedirectStandardError = true,
+                            StandardOutputEncoding = Encoding.UTF8,
+                            StandardErrorEncoding = Encoding.UTF8,
+                            CreateNoWindow = true
+                        };
+                        using (var p = Process.Start(psi))
+                        {
+                            if (p == null) return null;
+                            var sbOut = new StringBuilder();
+                            p.OutputDataReceived += (s, e) => { if (e.Data != null) sbOut.AppendLine(e.Data); };
+                            p.ErrorDataReceived += (s, e) => { };
+                            p.BeginOutputReadLine();
+                            p.BeginErrorReadLine();
+                            if (!p.WaitForExit(timeoutMs))
+                            {
+                                try { p.Kill(); } catch { }
+                                return null;
+                            }
+                            p.WaitForExit();
+                            string stdout = sbOut.ToString();
+                            if (string.IsNullOrEmpty(stdout)) return null;
+                            var ser = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
+                            return ser.Deserialize<Dictionary<string, object>>(stdout);
+                        }
+                    }
+                    catch
+                    {
+                        return null;
+                    }
+                }).ConfigureAwait(false);
+            }
+            finally
+            {
+                _cliGate.Release();
+            }
+        }
+
+        private static string BuildArgs(string[] args)
+        {
+            var sb = new StringBuilder();
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (i > 0) sb.Append(' ');
+                string a = args[i] ?? "";
+                bool quote = a.Length == 0 || a.IndexOfAny(new[] { ' ', '\t', '"' }) >= 0;
+                if (!quote) sb.Append(a);
+                else sb.Append('"').Append(a.Replace("\"", "\\\"")).Append('"');
+            }
+            return sb.ToString();
+        }
+
+        private static Dictionary<string, object> GetDict(Dictionary<string, object> d, string key)
+        {
+            object v;
+            if (d != null && d.TryGetValue(key, out v)) return v as Dictionary<string, object>;
+            return null;
+        }
+
+        private static object[] GetList(Dictionary<string, object> d, string key)
+        {
+            object v;
+            if (d != null && d.TryGetValue(key, out v))
+            {
+                var arr = v as object[];
+                if (arr != null) return arr;
+                var list = v as System.Collections.ArrayList;
+                if (list != null) return list.ToArray();
+            }
+            return null;
+        }
+
+        private static string GetString(Dictionary<string, object> d, string key)
+        {
+            object v;
+            if (d != null && d.TryGetValue(key, out v) && v != null) return v.ToString();
+            return "";
+        }
+
+        private static bool GetBool(Dictionary<string, object> d, string key)
+        {
+            object v;
+            if (d != null && d.TryGetValue(key, out v) && v is bool) return (bool)v;
+            return false;
+        }
+
+        private static long GetLong(Dictionary<string, object> d, string key)
+        {
+            object v;
+            if (d == null || !d.TryGetValue(key, out v) || v == null) return 0;
+            try { return Convert.ToInt64(v); }
+            catch { return 0; }
+        }
+    }
+}

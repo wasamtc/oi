@@ -1,0 +1,17 @@
+# User settings & runtime logs
+settings.json
+oi.log
+
+# Compiled binaries & build artifacts
+oi.exe
+*.exe
+*.pdb
+bin/
+obj/
+dist/
+
+# IDE & OS files
+.vs/
+.vscode/
+Thumbs.db
+Desktop.ini
