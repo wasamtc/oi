@@ -625,13 +625,14 @@ namespace OiApp
                     Text = "×",
                     Foreground = TextMuted,
                     FontSize = 13 * k,
-                    Margin = new Thickness(6, -1, 0, 0),
-                    Padding = new Thickness(3, 0, 3, 0),
+                    Margin = new Thickness(4, -1, 0, 0),
+                    Padding = new Thickness(5, 1, 5, 1),
                     Cursor = Cursors.Hand,
                     ToolTip = "移除此条已完成记录"
                 };
                 dismiss.MouseEnter += (s, e) => dismiss.Foreground = TextPrimary;
                 dismiss.MouseLeave += (s, e) => dismiss.Foreground = TextMuted;
+                dismiss.MouseLeftButtonDown += (s, e) => { e.Handled = true; };
                 dismiss.MouseLeftButtonUp += (s, e) =>
                 {
                     e.Handled = true;

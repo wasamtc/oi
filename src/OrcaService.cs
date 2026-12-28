@@ -166,6 +166,7 @@ namespace OiApp
         public void DismissDoneItem(AgentItem item)
         {
             if (item == null) return;
+            SnapshotState updated = null;
             lock (_lock)
             {
                 _dismissedDone[item.UniqueKey] = item.UpdatedAtMs;
@@ -176,12 +177,15 @@ namespace OiApp
                     _alertSummary = "";
                     _alertTarget = null;
                 }
+                updated = RebuildSnapshotFilteringDismissed(_lastEmittedSnapshot);
+                _lastEmittedSnapshot = updated;
             }
-            TriggerPollNow();
+            EmitSnapshot(updated);
         }
 
         public void ClearAllDoneItems(IEnumerable<AgentItem> currentItems)
         {
+            SnapshotState updated = null;
             lock (_lock)
             {
                 if (currentItems != null)
@@ -201,8 +205,42 @@ namespace OiApp
                     _alertSummary = "";
                     _alertTarget = null;
                 }
+                updated = RebuildSnapshotFilteringDismissed(_lastEmittedSnapshot);
+                _lastEmittedSnapshot = updated;
             }
-            TriggerPollNow();
+            EmitSnapshot(updated);
+        }
+
+        private SnapshotState RebuildSnapshotFilteringDismissed(SnapshotState src)
+        {
+            if (src == null) src = new SnapshotState();
+            var filtered = new List<AgentItem>();
+            if (src.Items != null)
+            {
+                foreach (var it in src.Items)
+                {
+                    if (it.StateKind == AgentStateKind.DoneRecent)
+                    {
+                        long dismissedTs;
+                        if (_dismissedDone.TryGetValue(it.UniqueKey, out dismissedTs) && it.UpdatedAtMs <= dismissedTs)
+                            continue;
+                    }
+                    filtered.Add(it);
+                }
+            }
+            return new SnapshotState
+            {
+                Items = filtered,
+                AttentionCount = filtered.Count(x => x.StateKind == AgentStateKind.NeedsAttention),
+                WorkingCount = filtered.Count(x => x.StateKind == AgentStateKind.Working),
+                DoneCount = filtered.Count(x => x.StateKind == AgentStateKind.DoneRecent),
+                ConnectedRemoteCount = src.ConnectedRemoteCount,
+                ConnectedRemoteNames = src.ConnectedRemoteNames ?? new List<string>(),
+                ActiveAlert = _activeAlert,
+                AlertSummary = _alertSummary,
+                AlertTarget = _alertTarget,
+                OrcaReachable = src.OrcaReachable
+            };
         }
 
         public void MarkItemSeen(string uniqueKey)
