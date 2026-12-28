@@ -281,7 +281,7 @@ namespace OiApp
                 }
                 if (!anyOk) orcaReachable = false;
 
-                int retentionMin = _settings.DoneRetentionMinutes > 0 ? _settings.DoneRetentionMinutes : 15;
+                int retentionMin = _settings.DoneRetentionMinutes > 0 ? _settings.DoneRetentionMinutes : 5;
                 long retentionMs = (long)retentionMin * 60L * 1000L;
 
                 AlertKind newAlertKind = AlertKind.None;

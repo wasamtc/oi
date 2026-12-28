@@ -202,7 +202,7 @@ namespace OiApp
         {
             SizePresetName = "Medium";
             SoundMuted = false;
-            DoneRetentionMinutes = 15;
+            DoneRetentionMinutes = 5;
             AutoStart = false;
             MonitorPlacements = new Dictionary<string, MonitorPlacement>();
         }
@@ -269,7 +269,7 @@ namespace OiApp
 
         public void Normalize()
         {
-            if (DoneRetentionMinutes <= 0) DoneRetentionMinutes = 15;
+            if (DoneRetentionMinutes <= 0) DoneRetentionMinutes = 5;
             SetSizePreset(GetSizePreset());
             if (MonitorPlacements == null)
             {
