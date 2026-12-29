@@ -44,6 +44,8 @@ namespace OiApp
 
         public event Action<SnapshotState> SnapshotUpdated;
         public event Action<AlertKind, string, AgentItem> AlertTriggered;
+        public Func<IntPtr, bool> EngageShieldHandler;
+        public Action ReleaseShieldHandler;
 
         public OrcaService(AppSettings settings)
         {
@@ -666,11 +668,17 @@ namespace OiApp
             }).ConfigureAwait(false);
         }
 
-        private async Task<bool> WaitForWorkspaceViaBridgeAsync(AgentItem item, int timeoutMs)
+        private class WorkspaceWaitResult
+        {
+            public bool Matched;
+            public bool Already;
+        }
+
+        private async Task<WorkspaceWaitResult> WaitForWorkspaceViaBridgeAsync(AgentItem item, int timeoutMs)
         {
             int port;
             string token;
-            if (!TryLoadBridgeEndpoint(out port, out token)) return false;
+            if (!TryLoadBridgeEndpoint(out port, out token)) return new WorkspaceWaitResult();
 
             return await Task.Run(() =>
             {
@@ -705,12 +713,16 @@ namespace OiApp
                     {
                         string text = sr.ReadToEnd();
                         var resDict = ser.Deserialize<Dictionary<string, object>>(text);
-                        return resDict != null && GetBool(resDict, "matched");
+                        return new WorkspaceWaitResult
+                        {
+                            Matched = resDict != null && GetBool(resDict, "matched"),
+                            Already = resDict != null && GetBool(resDict, "already")
+                        };
                     }
                 }
                 catch
                 {
-                    return false;
+                    return new WorkspaceWaitResult();
                 }
             }).ConfigureAwait(false);
         }
@@ -721,11 +733,16 @@ namespace OiApp
             MarkItemSeen(item.UniqueKey);
 
             string fgBefore = Win32Native.GetForegroundProcessName();
+            IntPtr orcaHwnd = Win32Native.FindOrcaMainWindow();
             bool orcaAlreadyActive = Win32Native.IsOrcaForegroundAndVisible();
             bool isRemote = item.EnvName != "local";
             int fallbackMs = isRemote ? 1400 : 350;
             bool raised = orcaAlreadyActive;
+            bool shielded = false;
+            int dipCount = 0;
+            CancellationTokenSource dipWatchCts = null;
             var fallbackCts = new CancellationTokenSource();
+
             if (!orcaAlreadyActive)
             {
                 var unusedFallback = Task.Run(async () =>
@@ -785,11 +802,41 @@ namespace OiApp
                 }
 
                 // Path 2: Priority CLI express lane (bypasses background poll _cliGate)
-                // For remote envs, also arm oi-bridge's /wait-workspace watcher BEFORE firing CLI so we raise Orca
-                // only AFTER Orca Desktop actually paints the remote workspace (preventing old-tab flash).
-                Task<bool> wsWaitTask = (isRemote && !orcaAlreadyActive)
-                    ? WaitForWorkspaceViaBridgeAsync(item, 1250)
+                // Always arm oi-bridge /wait-workspace for remote switches so we know the exact ms
+                // Orca Desktop finishes switching workspaces (both when backgrounded AND when foregrounded).
+                Task<WorkspaceWaitResult> wsWaitTask = isRemote
+                    ? WaitForWorkspaceViaBridgeAsync(item, 1300)
                     : null;
+
+                // When Orca is ALREADY foreground and we are running a remote terminal switch,
+                // engage a pixel-perfect click-through crossfade shield over Orca's bounds so
+                // Orca Desktop's Electron focus-blink never exposes windows behind Orca.
+                if (isRemote && orcaAlreadyActive && orcaHwnd != IntPtr.Zero && EngageShieldHandler != null)
+                {
+                    shielded = EngageShieldHandler(orcaHwnd);
+                    if (shielded)
+                    {
+                        dipWatchCts = new CancellationTokenSource();
+                        var watchToken = dipWatchCts.Token;
+                        var unusedWatch = Task.Run(async () =>
+                        {
+                            try
+                            {
+                                while (!watchToken.IsCancellationRequested)
+                                {
+                                    if (!Win32Native.IsWindowVisible(orcaHwnd) ||
+                                        Win32Native.IsIconic(orcaHwnd) ||
+                                        Win32Native.GetForegroundWindow() != orcaHwnd)
+                                    {
+                                        Interlocked.Increment(ref dipCount);
+                                    }
+                                    await Task.Delay(20, watchToken).ConfigureAwait(false);
+                                }
+                            }
+                            catch { }
+                        });
+                    }
+                }
 
                 if (item.Kind == "terminal" && !string.IsNullOrEmpty(lookupKey))
                 {
@@ -830,19 +877,35 @@ namespace OiApp
                         bool navigated = focusDict == null || GetBool(focusDict, "navigated");
 
                         bool wsMatched = false;
+                        bool wsAlready = false;
                         long wsWaitExtraMs = 0;
                         if (ok && wsWaitTask != null)
                         {
                             var swWait = Stopwatch.StartNew();
-                            var done = await Task.WhenAny(wsWaitTask, Task.Delay(380)).ConfigureAwait(false);
+                            var done = await Task.WhenAny(wsWaitTask, Task.Delay(450)).ConfigureAwait(false);
                             swWait.Stop();
                             wsWaitExtraMs = swWait.ElapsedMilliseconds;
-                            if (done == wsWaitTask) wsMatched = wsWaitTask.Result;
+                            if (done == wsWaitTask && wsWaitTask.Result != null)
+                            {
+                                wsMatched = wsWaitTask.Result.Matched;
+                                wsAlready = wsWaitTask.Result.Already;
+                            }
                         }
 
                         fallbackCts.Cancel();
                         bool raiseOk = true;
-                        if (ok && !raised)
+                        if (ok && shielded)
+                        {
+                            // Wait briefly for Electron/xterm to finish painting & settle its focus-blink
+                            // underneath the opaque shield, then ensure Orca is visible/active before crossfade.
+                            int settleMs = (wsMatched && !wsAlready) ? 70 : 220;
+                            await Task.Delay(settleMs).ConfigureAwait(false);
+                            if (!Win32Native.IsOrcaForegroundAndVisible())
+                            {
+                                raiseOk = Win32Native.RaiseOrcaWindow();
+                            }
+                        }
+                        else if (ok && !raised)
                         {
                             await Task.Delay(wsMatched ? 25 : 40).ConfigureAwait(false);
                             raised = true;
@@ -859,8 +922,15 @@ namespace OiApp
                             Log(string.Format("switch-retry env={0} nav={1}", item.EnvName, retryNav));
                         }
 
-                        Log(string.Format("switch env={0} ok={1} nav={2} ms={3} wsMatch={4}(+{5}ms) cache={6} fgBefore={7} raiseOk={8} fgAfter={9}",
-                            item.EnvName, ok, navigated, sw.ElapsedMilliseconds, wsMatched, wsWaitExtraMs, cacheHit, fgBefore, raiseOk, Win32Native.GetForegroundProcessName()));
+                        if (dipWatchCts != null) { dipWatchCts.Cancel(); }
+                        if (shielded)
+                        {
+                            shielded = false;
+                            if (ReleaseShieldHandler != null) ReleaseShieldHandler();
+                        }
+
+                        Log(string.Format("switch env={0} ok={1} nav={2} ms={3} wsMatch={4}(alr={5},+{6}ms) dips={7} cache={8} fgBefore={9} raiseOk={10} fgAfter={11}",
+                            item.EnvName, ok, navigated, sw.ElapsedMilliseconds, wsMatched, wsAlready, wsWaitExtraMs, Volatile.Read(ref dipCount), cacheHit, fgBefore, raiseOk, Win32Native.GetForegroundProcessName()));
                         if (ok) return true;
                     }
                 }
@@ -893,6 +963,15 @@ namespace OiApp
             catch { }
             finally
             {
+                if (dipWatchCts != null)
+                {
+                    dipWatchCts.Cancel();
+                    dipWatchCts.Dispose();
+                }
+                if (shielded && ReleaseShieldHandler != null)
+                {
+                    ReleaseShieldHandler();
+                }
                 fallbackCts.Cancel();
                 fallbackCts.Dispose();
                 if (!raised)

@@ -10,6 +10,7 @@ namespace OiApp
         public const int WS_EX_TOOLWINDOW = 0x00000080;
         public const int WS_EX_NOACTIVATE = 0x08000000;
         public const int WS_EX_TOPMOST = 0x00000008;
+        public const int WS_EX_TRANSPARENT = 0x00000020;
 
         public const int SW_RESTORE = 9;
         public const int SW_SHOW = 5;
@@ -107,6 +108,21 @@ namespace OiApp
         [DllImport("user32.dll")]
         public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 
+        [DllImport("user32.dll")]
+        public static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
+
+        [DllImport("user32.dll")]
+        public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
+
+        [DllImport("gdi32.dll")]
+        public static extern bool DeleteObject(IntPtr hObject);
+
+        public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+        public const uint PW_RENDERFULLCONTENT = 0x00000002;
+
         public const int WH_KEYBOARD_LL = 13;
         public const int WH_MOUSE_LL = 14;
         public const int WM_KEYDOWN = 0x0100;
@@ -202,6 +218,39 @@ namespace OiApp
             SetWindowLong(hwnd, GWL_EXSTYLE, ex);
         }
 
+        public static void SetClickThroughShieldStyle(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            int ex = GetWindowLong(hwnd, GWL_EXSTYLE);
+            ex |= WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+            SetWindowLong(hwnd, GWL_EXSTYLE, ex);
+        }
+
+        public static void PromoteTopmostNoActivate(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+
+        public static bool GetVisibleBounds(IntPtr hwnd, out RECT winRect, out RECT visibleRect)
+        {
+            winRect = new RECT();
+            visibleRect = new RECT();
+            if (hwnd == IntPtr.Zero) return false;
+            if (!GetWindowRect(hwnd, out winRect)) return false;
+            int hr = -1;
+            try
+            {
+                hr = DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out visibleRect, Marshal.SizeOf(typeof(RECT)));
+            }
+            catch { }
+            if (hr != 0 || (visibleRect.Right - visibleRect.Left) <= 0 || (visibleRect.Bottom - visibleRect.Top) <= 0)
+            {
+                visibleRect = winRect;
+            }
+            return (visibleRect.Right - visibleRect.Left) > 0 && (visibleRect.Bottom - visibleRect.Top) > 0;
+        }
+
         public static void MoveWindowPixels(IntPtr hwnd, int x, int y, int width, int height, bool noActivate)
         {
             if (hwnd == IntPtr.Zero) return;
@@ -283,7 +332,6 @@ namespace OiApp
                 if (targetPid != 0) AllowSetForegroundWindow((int)targetPid);
 
                 // Atomic Z-order promotion above any non-topmost foreground app (e.g., Chrome)
-                // WITHOUT AttachThreadInput across Chromium/Electron processes or fake Alt keys.
                 SetWindowPos(target, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
                 SetWindowPos(target, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
                 BringWindowToTop(target);
@@ -291,8 +339,28 @@ namespace OiApp
 
                 if (GetForegroundWindow() != target)
                 {
-                    SwitchToThisWindow(target, true);
-                    SetForegroundWindow(target);
+                    // Transfer keyboard focus cleanly by attaching ONLY current thread to foreground thread
+                    // (never attaching Chrome & Orca threads to each other).
+                    IntPtr curFg = GetForegroundWindow();
+                    uint fgPid;
+                    uint fgThread = curFg != IntPtr.Zero ? GetWindowThreadProcessId(curFg, out fgPid) : 0;
+                    uint curThread = GetCurrentThreadId();
+                    bool attached = false;
+                    try
+                    {
+                        if (fgThread != 0 && fgThread != curThread)
+                            attached = AttachThreadInput(curThread, fgThread, true);
+                        SetForegroundWindow(target);
+                        if (GetForegroundWindow() != target)
+                        {
+                            SwitchToThisWindow(target, true);
+                            SetForegroundWindow(target);
+                        }
+                    }
+                    finally
+                    {
+                        if (attached) AttachThreadInput(curThread, fgThread, false);
+                    }
                 }
 
                 return GetForegroundWindow() == target;

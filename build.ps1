@@ -11,6 +11,7 @@ $sources = @(
     (Join-Path $root "src\SoundChime.cs"),
     (Join-Path $root "src\GlobalHotkeyMonitor.cs"),
     (Join-Path $root "src\OrcaService.cs"),
+    (Join-Path $root "src\TransitionShieldWindow.cs"),
     (Join-Path $root "src\PanelWindow.cs"),
     (Join-Path $root "src\IslandWindow.cs"),
     (Join-Path $root "src\Program.cs")

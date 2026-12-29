@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Threading;
 using System.Windows;
+using System.Windows.Interop;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using WinForms = System.Windows.Forms;
@@ -20,6 +21,7 @@ namespace OiApp
 
         private readonly List<IslandWindow> _windows = new List<IslandWindow>();
         private PanelWindow _panelWindow;
+        private TransitionShieldWindow _shieldWindow;
         private GlobalHotkeyMonitor _hotkeyMonitor;
         private readonly DispatcherTimer _pollTimer;
         private readonly DispatcherTimer _uiRefreshTimer;
@@ -43,6 +45,9 @@ namespace OiApp
             Service.AlertTriggered += OnAlertTriggered;
 
             _panelWindow = new PanelWindow(this);
+            _shieldWindow = new TransitionShieldWindow();
+            Service.EngageShieldHandler = EngageOrcaTransitionShield;
+            Service.ReleaseShieldHandler = ReleaseOrcaTransitionShield;
             _hotkeyMonitor = new GlobalHotkeyMonitor();
             _hotkeyMonitor.IsPanelOpenCheck = () => _panelWindow != null && _panelWindow.IsPanelOpen;
             _hotkeyMonitor.ExpandChordPressed += OnExpandChordPressed;
@@ -205,6 +210,62 @@ namespace OiApp
             return null;
         }
 
+        public bool EngageOrcaTransitionShield(IntPtr orcaHwnd)
+        {
+            if (_shieldWindow == null || Application.Current == null) return false;
+            try
+            {
+                bool result = false;
+                Action work = () =>
+                {
+                    var keepAbove = new List<IntPtr>();
+                    foreach (var w in _windows)
+                    {
+                        try
+                        {
+                            IntPtr h = new WindowInteropHelper(w).Handle;
+                            if (h != IntPtr.Zero) keepAbove.Add(h);
+                        }
+                        catch { }
+                    }
+                    if (_panelWindow != null && _panelWindow.IsVisible)
+                    {
+                        try
+                        {
+                            IntPtr ph = new WindowInteropHelper(_panelWindow).Handle;
+                            if (ph != IntPtr.Zero) keepAbove.Add(ph);
+                        }
+                        catch { }
+                    }
+                    result = _shieldWindow.EngageForWindow(orcaHwnd, keepAbove);
+                };
+
+                if (Application.Current.Dispatcher.CheckAccess())
+                    work();
+                else
+                    Application.Current.Dispatcher.Invoke(work);
+
+                return result;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public void ReleaseOrcaTransitionShield()
+        {
+            if (_shieldWindow == null || Application.Current == null) return;
+            try
+            {
+                Application.Current.Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_shieldWindow != null) _shieldWindow.ReleaseCrossfade();
+                }));
+            }
+            catch { }
+        }
+
         public void TogglePanelFor(IslandWindow island)
         {
             if (_panelWindow == null || island == null) return;
@@ -360,6 +421,11 @@ namespace OiApp
             {
                 try { _panelWindow.Close(); } catch { }
                 _panelWindow = null;
+            }
+            if (_shieldWindow != null)
+            {
+                try { _shieldWindow.Close(); } catch { }
+                _shieldWindow = null;
             }
             foreach (var w in _windows)
             {

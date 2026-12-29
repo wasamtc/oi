@@ -79,6 +79,7 @@ oi/
 │   ├── OrcaService.cs             # Orca 本地/远程轮询、状态变更检测与无闪跳转
 │   ├── IslandWindow.cs            # 多屏胶囊/侧边栏、左键拖拽磁吸与提醒横幅
 │   ├── PanelWindow.cs             # 独立 GPU 动画弹出面板
+│   ├── TransitionShieldWindow.cs  # 零闪跳穿透淡出过渡层（屏蔽远端切换焦点闪烁）
 │   ├── GlobalHotkeyMonitor.cs     # 低开销全局快捷键（Ctrl+O+I / 返回键）
 │   ├── SoundChime.cs              # 内存合成柔和双音提示铃（零外部音频文件）
 │   └── Win32Native.cs             # Per-Monitor DPI、置顶不抢焦点与窗口唤起
