@@ -48,11 +48,11 @@ A lightweight, zero-dependency Windows Dynamic Island & edge status bar for **Or
 ```powershell
 git clone https://github.com/wasamtc/oi.git
 cd oi
-.\build.ps1
+.\build.ps1 -InstallStartMenu
 .\oi.exe
 ```
 
-编译完成后会在项目根目录生成单文件 `oi.exe`：
+编译完成后会在项目根目录生成自带高清胶囊图标的单文件 `oi.exe`（加 `-InstallStartMenu` 会自动在 Windows 开始菜单创建 `oi` 快捷方式，按 `Win` 键搜 `oi` 即可启动）：
 * 运行配置文件自动保存在同目录 `settings.json`（绿色便携）；运行日志存放在 `%LOCALAPPDATA%\oi\oi.log`，避免分享目录时误带本机日志。
 * 右键系统托盘图标可一键勾选 **开机自动启动**、切换尺寸、静音或测试提醒效果。
 
