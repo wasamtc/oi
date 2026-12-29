@@ -76,6 +76,7 @@ oi/
 ├── src/
 │   ├── Program.cs                 # 应用入口、多屏管理、系统托盘与开机自启
 │   ├── Models.cs                  # 数据模型、尺寸预设与 settings.json 持久化
+│   ├── OrcaUiaNavigator.cs        # Windows UI Automation 精准标签页/侧边栏直达（支持同工作区多对话）
 │   ├── OrcaService.cs             # Orca 本地/远程轮询、状态变更检测与无闪跳转
 │   ├── IslandWindow.cs            # 多屏胶囊/侧边栏、左键拖拽磁吸与提醒横幅
 │   ├── PanelWindow.cs             # 独立 GPU 动画弹出面板

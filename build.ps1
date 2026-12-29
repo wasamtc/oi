@@ -14,6 +14,7 @@ $sources = @(
     (Join-Path $root "src\Win32Native.cs"),
     (Join-Path $root "src\SoundChime.cs"),
     (Join-Path $root "src\GlobalHotkeyMonitor.cs"),
+    (Join-Path $root "src\OrcaUiaNavigator.cs"),
     (Join-Path $root "src\OrcaService.cs"),
     (Join-Path $root "src\TransitionShieldWindow.cs"),
     (Join-Path $root "src\PanelWindow.cs"),
@@ -30,7 +31,9 @@ $refs = @(
     "/r:System.Xaml.dll",
     "/r:$wpfDir\WindowsBase.dll",
     "/r:$wpfDir\PresentationCore.dll",
-    "/r:$wpfDir\PresentationFramework.dll"
+    "/r:$wpfDir\PresentationFramework.dll",
+    "/r:$wpfDir\UIAutomationClient.dll",
+    "/r:$wpfDir\UIAutomationTypes.dll"
 )
 
 & $csc /nologo /optimize+ /platform:x64 /target:winexe /utf8output /out:$outExe @refs @sources

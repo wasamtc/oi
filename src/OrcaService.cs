@@ -901,6 +901,36 @@ namespace OiApp
             }).ConfigureAwait(false);
         }
 
+        private bool CanUseSidebarUia(AgentItem item)
+        {
+            if (item == null || string.IsNullOrWhiteSpace(item.Title) || string.IsNullOrWhiteSpace(item.Workspace))
+                return false;
+
+            string t = item.Title.Trim();
+            string w = item.Workspace.Trim();
+            lock (_lock)
+            {
+                foreach (var kv in _lastRawItemsByEnv)
+                {
+                    if (kv.Value == null) continue;
+                    foreach (var other in kv.Value)
+                    {
+                        if (other == null || other.UniqueKey == item.UniqueKey) continue;
+                        if (string.Equals((other.Title ?? "").Trim(), t, StringComparison.OrdinalIgnoreCase) &&
+                            string.Equals((other.Workspace ?? "").Trim(), w, StringComparison.OrdinalIgnoreCase))
+                        {
+                            // Sidebar row label omits hostname, so do not guess if another host shares (title, workspace)
+                            if (!string.Equals(other.EnvName, item.EnvName, StringComparison.OrdinalIgnoreCase))
+                                return false;
+                            if (string.Equals(other.AgentName ?? "", item.AgentName ?? "", StringComparison.OrdinalIgnoreCase))
+                                return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
         public async Task<bool> FocusSessionAsync(AgentItem item)
         {
             if (item == null) return false;
@@ -911,6 +941,8 @@ namespace OiApp
             IntPtr orcaHwnd = Win32Native.FindOrcaMainWindow();
             bool orcaAlreadyActive = Win32Native.IsOrcaForegroundAndVisible();
             bool isRemote = item.EnvName != "local";
+            bool isChat = string.Equals(item.Kind, "chat", StringComparison.OrdinalIgnoreCase);
+            bool canUseSidebarUia = CanUseSidebarUia(item);
             int fallbackMs = isRemote ? 1400 : 350;
             int raised = orcaAlreadyActive ? 1 : 0;
             bool shielded = false;
@@ -957,8 +989,79 @@ namespace OiApp
                     }
                 }
 
-                // Fast Path 1: Local Orca companion bridge plugin (~5-15ms direct desktop switch)
-                if (!isRemote)
+                // Fast Path 1A: Local chat sessions (Orca CLI/Plugin API only opens workspace, not specific chat tabs)
+                if (!isRemote && isChat)
+                {
+                    if (orcaHwnd != IntPtr.Zero && Win32Native.IsIconic(orcaHwnd))
+                    {
+                        if (Volatile.Read(ref _focusSeq) == mySeq && Interlocked.CompareExchange(ref raised, 1, 0) == 0)
+                        {
+                            Win32Native.RaiseOrcaWindow();
+                            await Task.Delay(80).ConfigureAwait(false);
+                        }
+                    }
+
+                    if (orcaHwnd != IntPtr.Zero && canUseSidebarUia)
+                    {
+                        var sideRes = await OrcaUiaNavigator.TryFocusItemAsync(
+                            orcaHwnd, item, true, false, false, () => Volatile.Read(ref _focusSeq) == mySeq, 700).ConfigureAwait(false);
+                        if (sideRes.Ok)
+                        {
+                            fallbackCts.Cancel();
+                            bool raiseOk = true;
+                            if (Volatile.Read(ref _focusSeq) == mySeq && Interlocked.CompareExchange(ref raised, 1, 0) == 0)
+                            {
+                                await Task.Delay(25).ConfigureAwait(false);
+                                if (Volatile.Read(ref _focusSeq) == mySeq)
+                                {
+                                    raiseOk = Win32Native.RaiseOrcaWindow();
+                                }
+                            }
+                            Log(string.Format("uia-local-chat via={0} title={1} ms={2} fgBefore={3} raiseOk={4} fgAfter={5}",
+                                sideRes.Via, item.Title, sideRes.ElapsedMs, fgBefore, raiseOk, Win32Native.GetForegroundProcessName()));
+                            return true;
+                        }
+                    }
+
+                    // Fallback when sidebar is collapsed: open workspace via bridge, then click the exact top tab via UIA
+                    bool bridgedChat = await TryFocusViaBridgeAsync(item, "").ConfigureAwait(false);
+                    bool tabClicked = false;
+                    if (orcaHwnd != IntPtr.Zero && Volatile.Read(ref _focusSeq) == mySeq)
+                    {
+                        var tabRes = await OrcaUiaNavigator.TryFocusItemAsync(
+                            orcaHwnd, item, false, true, false, () => Volatile.Read(ref _focusSeq) == mySeq, 700).ConfigureAwait(false);
+                        if (!tabRes.Ok && bridgedChat && Volatile.Read(ref _focusSeq) == mySeq)
+                        {
+                            await Task.Delay(110).ConfigureAwait(false);
+                            if (Volatile.Read(ref _focusSeq) == mySeq)
+                            {
+                                tabRes = await OrcaUiaNavigator.TryFocusItemAsync(
+                                    orcaHwnd, item, false, true, false, () => Volatile.Read(ref _focusSeq) == mySeq, 700).ConfigureAwait(false);
+                            }
+                        }
+                        if (tabRes.Ok)
+                        {
+                            tabClicked = true;
+                            Log(string.Format("uia-local-tab title={0} ms={1}", item.Title, tabRes.ElapsedMs));
+                        }
+                    }
+
+                    if (bridgedChat || tabClicked)
+                    {
+                        fallbackCts.Cancel();
+                        if (Volatile.Read(ref _focusSeq) == mySeq && Interlocked.CompareExchange(ref raised, 1, 0) == 0)
+                        {
+                            await Task.Delay(25).ConfigureAwait(false);
+                            bool rOk = Win32Native.RaiseOrcaWindow();
+                            Log(string.Format("raise-local-chat ok={0} bridged={1} tab={2} fgBefore={3} fgAfter={4}",
+                                rOk, bridgedChat, tabClicked, fgBefore, Win32Native.GetForegroundProcessName()));
+                        }
+                        return true;
+                    }
+                }
+
+                // Fast Path 1B: Local terminal via companion bridge plugin (~5-15ms direct desktop switch)
+                if (!isRemote && !isChat)
                 {
                     bool bridged = await TryFocusViaBridgeAsync(item, cachedEntry != null ? cachedEntry.Handle : "").ConfigureAwait(false);
                     if (bridged)
@@ -970,6 +1073,30 @@ namespace OiApp
                             bool rOk = Win32Native.RaiseOrcaWindow();
                             Log(string.Format("raise-local ok={0} fgBefore={1} fgAfter={2}", rOk, fgBefore, Win32Native.GetForegroundProcessName()));
                         }
+                        return true;
+                    }
+                }
+
+                // Fast Path 1C: Remote (or unbridged local) sidebar UIA direct invoke — zero SSH latency & zero focus-blink
+                if (orcaHwnd != IntPtr.Zero && !Win32Native.IsIconic(orcaHwnd) && canUseSidebarUia)
+                {
+                    bool requireOnScreen = !isChat;
+                    var uiaRes = await OrcaUiaNavigator.TryFocusItemAsync(
+                        orcaHwnd, item, true, false, requireOnScreen, () => Volatile.Read(ref _focusSeq) == mySeq, 700).ConfigureAwait(false);
+                    if (uiaRes.Ok)
+                    {
+                        fallbackCts.Cancel();
+                        bool raiseOk = true;
+                        if (Volatile.Read(ref _focusSeq) == mySeq && Interlocked.CompareExchange(ref raised, 1, 0) == 0)
+                        {
+                            await Task.Delay(25).ConfigureAwait(false);
+                            if (Volatile.Read(ref _focusSeq) == mySeq)
+                            {
+                                raiseOk = Win32Native.RaiseOrcaWindow();
+                            }
+                        }
+                        Log(string.Format("uia-fast env={0} via={1} title={2} ms={3} fgBefore={4} raiseOk={5} fgAfter={6}",
+                            item.EnvName, uiaRes.Via, item.Title, uiaRes.ElapsedMs, fgBefore, raiseOk, Win32Native.GetForegroundProcessName()));
                         return true;
                     }
                 }
