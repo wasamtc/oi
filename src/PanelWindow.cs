@@ -21,6 +21,7 @@ namespace OiApp
 
         private Border _outerRim;
         private Border _cardBorder;
+        private ScrollViewer _scrollViewer;
         private ScaleTransform _scaleTf;
         private TranslateTransform _slideTf;
         private TransformGroup _tfGroup;
@@ -204,7 +205,7 @@ namespace OiApp
                     if (xBtn == 1)
                     {
                         Dispatcher.BeginInvoke(new Action(() => CloseAnimated()));
-                        return Win32Native.CallNextHookEx(_mouseHookId, nCode, wParam, lParam);
+                        return (IntPtr)1; // swallow Back so Chrome/Explorer behind does not navigate back
                     }
                 }
 
@@ -280,6 +281,7 @@ namespace OiApp
 
             island.SetPanelActiveVisual(true);
             InstallOutsideClickHook();
+            _manager.Service.TriggerPollNow(true);
 
             // Run pure GPU 60fps composition entrance animation on next render frame
             Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(() =>
@@ -530,6 +532,13 @@ namespace OiApp
                 Margin = new Thickness(0, 0, 0, 8 * k)
             });
 
+            double prevScrollOffset = 0.0;
+            if (_scrollViewer != null)
+            {
+                try { prevScrollOffset = _scrollViewer.VerticalOffset; } catch { }
+            }
+            _scrollViewer = null;
+
             if (snap.Items == null || snap.Items.Count == 0)
             {
                 container.Children.Add(new Border
@@ -561,6 +570,12 @@ namespace OiApp
                     listStack.Children.Add(MakeAgentRow(item, panelW, k));
                 }
                 scroll.Content = listStack;
+                _scrollViewer = scroll;
+                if (prevScrollOffset > 0.0)
+                {
+                    double restore = prevScrollOffset;
+                    scroll.Loaded += (ls, le) => scroll.ScrollToVerticalOffset(restore);
+                }
                 container.Children.Add(scroll);
             }
 
@@ -642,6 +657,9 @@ namespace OiApp
                 _isSwitching = true;
                 e.Handled = true;
 
+                // Pre-authorize Orca foreground from this real user-input event context
+                Win32Native.PreAllowOrcaForeground();
+
                 card.Background = BtnActiveBg;
                 card.BorderBrush = BtnActiveBorder;
                 if (statePill != null && statePill.Child is TextBlock)
@@ -652,13 +670,13 @@ namespace OiApp
                 // Trigger focus immediately (bridge ~10ms, or priority CLI fallback)
                 var unused = _manager.Service.FocusSessionAsync(item);
 
-                // Keep crisp 70ms click highlight, then smoothly glide panel away so it never
-                // freezes on screen or clashes with Orca repainting underneath.
+                // Keep crisp 70ms click highlight, then smoothly glide panel away (token-guarded)
+                int clickToken = _animToken;
                 var closeTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(70) };
                 closeTimer.Tick += (ts, te) =>
                 {
                     closeTimer.Stop();
-                    CloseAnimated();
+                    if (clickToken == _animToken) CloseAnimated();
                 };
                 closeTimer.Start();
             };
@@ -816,9 +834,32 @@ namespace OiApp
                 var bounds = screen.Bounds;
                 var work = screen.WorkingArea;
                 double scale = Win32Native.GetDpiScaleAtPoint(bounds.Left + bounds.Width / 2, bounds.Top + bounds.Height / 2);
+                if (scale <= 0) scale = 1.0;
 
-                int pxW = (int)Math.Ceiling(dipW * scale);
-                int pxH = (int)Math.Ceiling(dipH * scale);
+                double wpfScale = scale;
+                var ps = PresentationSource.FromVisual(this);
+                if (ps != null && ps.CompositionTarget != null && ps.CompositionTarget.TransformToDevice.M11 > 0)
+                {
+                    wpfScale = ps.CompositionTarget.TransformToDevice.M11;
+                }
+
+                // Reconcile mixed-DPI monitor scaling so WPF never clips on secondary or hot-plugged screens
+                if (Math.Abs(scale - wpfScale) > 0.01)
+                {
+                    double ratio = scale / wpfScale;
+                    _outerRim.LayoutTransform = new ScaleTransform(ratio, ratio);
+                }
+                else if (_outerRim.LayoutTransform != Transform.Identity)
+                {
+                    _outerRim.LayoutTransform = Transform.Identity;
+                }
+
+                _outerRim.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                double desiredW = Math.Max(320 * (scale / wpfScale), Math.Ceiling(_outerRim.DesiredSize.Width));
+                double desiredH = Math.Max(120 * (scale / wpfScale), Math.Ceiling(_outerRim.DesiredSize.Height));
+
+                int pxW = (int)Math.Ceiling(desiredW * wpfScale);
+                int pxH = (int)Math.Ceiling(desiredH * wpfScale);
                 int padPx = (int)Math.Round(12 * scale); // _outerRim Margin
                 int gapPx = (int)Math.Round(8 * scale);
 
@@ -849,24 +890,27 @@ namespace OiApp
                     pxY = pillRect.Bottom + gapPx - padPx;
                 }
 
-                // Keep visible card strictly inside monitor work area
+                // Keep visible card strictly inside monitor work area (safe when work area < panel size)
                 int minX = work.Left + 4 - padPx;
                 int maxX = work.Right - pxW - 4 + padPx;
                 int minY = bounds.Top + 4 - padPx;
                 int maxY = work.Bottom - pxH - 4 + padPx;
-                if (pxX < minX) pxX = minX;
-                if (pxX > maxX) pxX = maxX;
-                if (pxY < minY) pxY = minY;
-                if (pxY > maxY) pxY = maxY;
+                if (maxX < minX) pxX = minX;
+                else if (pxX < minX) pxX = minX;
+                else if (pxX > maxX) pxX = maxX;
+                if (maxY < minY) pxY = minY;
+                else if (pxY < minY) pxY = minY;
+                else if (pxY > maxY) pxY = maxY;
 
-                Width = dipW;
-                Height = dipH;
-                Left = pxX / scale;
-                Top = pxY / scale;
+                Width = desiredW;
+                Height = desiredH;
+                Left = pxX / wpfScale;
+                Top = pxY / wpfScale;
                 IntPtr hwnd = new WindowInteropHelper(this).Handle;
                 if (hwnd != IntPtr.Zero)
                 {
-                    Win32Native.MoveWindowPixels(hwnd, pxX, pxY, pxW, pxH, false);
+                    // P1-4: Always pass noActivate=true and only showWindow if already visible
+                    Win32Native.MoveWindowPixels(hwnd, pxX, pxY, pxW, pxH, true, IsVisible);
                 }
             }
             catch { }

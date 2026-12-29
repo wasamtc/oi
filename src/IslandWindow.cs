@@ -32,6 +32,8 @@ namespace OiApp
         private SnapshotState _lastSnapshot = new SnapshotState();
         private string _lastRenderSig = "";
         private string _lastToastKey = "";
+        private SnapAnchor? _lastLayoutDir = null;
+        private int _toastAnimToken = 0;
 
         private ScaleTransform _toastScale = new ScaleTransform(0.95, 0.95);
         private TranslateTransform _toastSlide = new TranslateTransform();
@@ -46,6 +48,8 @@ namespace OiApp
         private int _moveStartWinY;
         private int _currentPxX;
         private int _currentPxY;
+        private int _currentPxW = 140;
+        private int _currentPxH = 42;
         private int _pillPxW = 140;
         private int _pillPxH = 42;
         private const double SnapThresholdDip = 28.0;
@@ -84,6 +88,7 @@ namespace OiApp
 
         private static readonly Brush StateDoneFg = MakeBrush("#7DD3FC");
         private static readonly Brush StateAttnFg = MakeBrush("#FCD34D");
+        private static readonly Brush ToastIconDark = MakeBrush("#0B1018");
 
         public WinForms.Screen TargetScreen { get { return _screen; } }
         public string ScreenDeviceName { get { return _deviceName; } }
@@ -115,8 +120,8 @@ namespace OiApp
                 return new System.Drawing.Rectangle(winX, winY, _pillPxW, _pillPxH);
             }
             SnapAnchor dir = GetExpandDirection();
-            int winW = (int)Math.Ceiling(Width * scale);
-            int winH = (int)Math.Ceiling(Height * scale);
+            int winW = _currentPxW;
+            int winH = _currentPxH;
             if (dir == SnapAnchor.TopEdge)
                 return new System.Drawing.Rectangle(winX + (winW - _pillPxW) / 2, winY, _pillPxW, _pillPxH);
             if (dir == SnapAnchor.BottomEdge)
@@ -218,6 +223,10 @@ namespace OiApp
             _shellBorder.PreviewMouseMove += OnShellMouseMove;
             _shellBorder.PreviewMouseLeftButtonDown += OnShellMouseDown;
             _shellBorder.PreviewMouseLeftButtonUp += OnShellMouseUp;
+            _shellBorder.LostMouseCapture += (s, e) =>
+            {
+                if (_isPressing || _isMoving) FinishPressOrMove(false);
+            };
             _shellBorder.MouseRightButtonUp += OnRightClick;
 
             Content = _layoutHost;
@@ -238,6 +247,7 @@ namespace OiApp
             _panelOpenHere = active;
             if (active && _toastBanner.Visibility == Visibility.Visible)
             {
+                _toastAnimToken++;
                 _toastBanner.BeginAnimation(UIElement.OpacityProperty, null);
                 _toastBanner.Visibility = Visibility.Collapsed;
                 _lastToastKey = "";
@@ -249,8 +259,10 @@ namespace OiApp
         private void OnToastClick(object sender, MouseButtonEventArgs e)
         {
             e.Handled = true;
+            Win32Native.PreAllowOrcaForeground();
             AgentItem target = _lastSnapshot != null ? _lastSnapshot.AlertTarget : null;
-            AnimateToastOut(() => _manager.Service.DismissActiveAlert());
+            string expectedKey = target != null ? target.UniqueKey : null;
+            AnimateToastOut(() => _manager.Service.DismissActiveAlert(expectedKey));
             if (target != null)
             {
                 var unused = _manager.Service.FocusSessionAsync(target);
@@ -364,8 +376,8 @@ namespace OiApp
             int snapPx = (int)Math.Round(SnapThresholdDip * scale);
             int marginPx = (int)Math.Round(6 * scale);
 
-            int curW = Math.Max(36, (int)Math.Ceiling(Width * scale));
-            int curH = Math.Max(30, (int)Math.Ceiling(Height * scale));
+            int curW = Math.Max(36, _currentPxW);
+            int curH = Math.Max(30, _currentPxH);
 
             int candX = _moveStartWinX + dxPx;
             int candY = _moveStartWinY + dyPx;
@@ -474,6 +486,11 @@ namespace OiApp
         private void RebuildLayoutHostStructure()
         {
             SnapAnchor dir = GetExpandDirection();
+            if (_lastLayoutDir.HasValue && _lastLayoutDir.Value == dir && _layoutHost.Children.Count == 2)
+            {
+                return;
+            }
+            _lastLayoutDir = dir;
             _layoutHost.Children.Clear();
             _layoutHost.RowDefinitions.Clear();
             _layoutHost.ColumnDefinitions.Clear();
@@ -618,6 +635,7 @@ namespace OiApp
                 RepeatBehavior = RepeatBehavior.Forever,
                 EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut }
             };
+            Timeline.SetDesiredFrameRate(anim, 20);
             _pulseOverlay.BeginAnimation(UIElement.OpacityProperty, anim);
         }
 
@@ -633,6 +651,7 @@ namespace OiApp
 
         private void AnimateToastIn()
         {
+            int token = ++_toastAnimToken;
             SnapAnchor dir = GetExpandDirection();
             double dx = 0, dy = 0;
             if (dir == SnapAnchor.TopEdge) dy = -8;
@@ -654,6 +673,7 @@ namespace OiApp
 
             Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(() =>
             {
+                if (token != _toastAnimToken) return;
                 var ease = new ExponentialEase { EasingMode = EasingMode.EaseOut, Exponent = 4.0 };
                 var dur = TimeSpan.FromMilliseconds(220);
                 _toastBanner.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(170)) { EasingFunction = ease });
@@ -671,11 +691,13 @@ namespace OiApp
                 if (afterFade != null) afterFade();
                 return;
             }
+            int token = ++_toastAnimToken;
             var ease = new CubicEase { EasingMode = EasingMode.EaseIn };
             var dur = TimeSpan.FromMilliseconds(150);
             var anim = new DoubleAnimation(_toastBanner.Opacity, 0.0, dur) { EasingFunction = ease };
             anim.Completed += (s, e) =>
             {
+                if (token != _toastAnimToken) return;
                 _toastBanner.BeginAnimation(UIElement.OpacityProperty, null);
                 _toastBanner.Visibility = Visibility.Collapsed;
                 _toastBanner.Opacity = 0.0;
@@ -731,7 +753,7 @@ namespace OiApp
                 Child = new TextBlock
                 {
                     Text = isAttn ? "!" : "✓",
-                    Foreground = MakeBrush("#0B1018"),
+                    Foreground = ToastIconDark,
                     FontSize = 12.5 * k,
                     FontWeight = FontWeights.Bold,
                     HorizontalAlignment = HorizontalAlignment.Center,
@@ -770,10 +792,11 @@ namespace OiApp
             };
             close.MouseEnter += (s, e) => close.Foreground = TextPrimary;
             close.MouseLeave += (s, e) => close.Foreground = TextSecondary;
+            string alertTargetKey = snap.AlertTarget != null ? snap.AlertTarget.UniqueKey : null;
             close.MouseLeftButtonUp += (s, e) =>
             {
                 e.Handled = true;
-                AnimateToastOut(() => _manager.Service.DismissActiveAlert());
+                AnimateToastOut(() => _manager.Service.DismissActiveAlert(alertTargetKey));
             };
             row.Children.Add(close);
 
@@ -1014,7 +1037,7 @@ namespace OiApp
             menu.Items.Add(new Separator());
             menu.Items.Add(MakeMenuItem(_manager.Settings.SoundMuted ? "取消静音提示音" : "静音提示音", false, () => _manager.ToggleMute()));
             menu.Items.Add(MakeMenuItem("清空已完成列表", false, () => _manager.Service.ClearAllDoneItems(_lastSnapshot.Items)));
-            menu.Items.Add(MakeMenuItem("立即刷新", false, () => _manager.Service.TriggerPollNow()));
+            menu.Items.Add(MakeMenuItem("立即刷新", false, () => _manager.Service.TriggerPollNow(true)));
             menu.Items.Add(new Separator());
             menu.Items.Add(MakeMenuItem("退出 oi", false, () => _manager.ExitApp()));
             return menu;
@@ -1037,18 +1060,36 @@ namespace OiApp
         {
             try
             {
+                var bounds = _screen.Bounds;
+                var work = _screen.WorkingArea;
+                double scale = GetMonitorDpiScale();
+                if (scale <= 0) scale = 1.0;
+
+                double wpfScale = scale;
+                var ps = PresentationSource.FromVisual(this);
+                if (ps != null && ps.CompositionTarget != null && ps.CompositionTarget.TransformToDevice.M11 > 0)
+                {
+                    wpfScale = ps.CompositionTarget.TransformToDevice.M11;
+                }
+
+                if (Math.Abs(scale - wpfScale) > 0.01)
+                {
+                    double ratio = scale / wpfScale;
+                    _layoutHost.LayoutTransform = new ScaleTransform(ratio, ratio);
+                }
+                else if (_layoutHost.LayoutTransform != Transform.Identity)
+                {
+                    _layoutHost.LayoutTransform = Transform.Identity;
+                }
+
                 _outerShadowRim.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
                 _layoutHost.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
                 Size desired = _layoutHost.DesiredSize;
                 double dipW = Math.Max(36, Math.Ceiling(desired.Width));
                 double dipH = Math.Max(30, Math.Ceiling(desired.Height));
 
-                var bounds = _screen.Bounds;
-                var work = _screen.WorkingArea;
-                double scale = GetMonitorDpiScale();
-
-                int pxW = (int)Math.Ceiling(dipW * scale);
-                int pxH = (int)Math.Ceiling(dipH * scale);
+                int pxW = (int)Math.Ceiling(dipW * wpfScale);
+                int pxH = (int)Math.Ceiling(dipH * wpfScale);
                 int marginPx = (int)Math.Round(6 * scale);
 
                 _pillPxW = Math.Max(36, (int)Math.Ceiling(_outerShadowRim.DesiredSize.Width * scale));
@@ -1112,22 +1153,26 @@ namespace OiApp
                 int maxX = bounds.Right - pxW - 2;
                 int minY = bounds.Top + 2;
                 int maxY = bounds.Bottom - pxH - 2;
-                if (pxX < minX) pxX = minX;
-                if (pxX > maxX) pxX = maxX;
-                if (pxY < minY) pxY = minY;
-                if (pxY > maxY) pxY = maxY;
+                if (maxX < minX) pxX = minX;
+                else if (pxX < minX) pxX = minX;
+                else if (pxX > maxX) pxX = maxX;
+                if (maxY < minY) pxY = minY;
+                else if (pxY < minY) pxY = minY;
+                else if (pxY > maxY) pxY = maxY;
 
                 _currentPxX = pxX;
                 _currentPxY = pxY;
+                _currentPxW = pxW;
+                _currentPxH = pxH;
 
                 IntPtr hwnd = new WindowInteropHelper(this).Handle;
                 Width = dipW;
                 Height = dipH;
-                Left = pxX / scale;
-                Top = pxY / scale;
+                Left = pxX / wpfScale;
+                Top = pxY / wpfScale;
                 if (hwnd != IntPtr.Zero)
                 {
-                    Win32Native.MoveWindowPixels(hwnd, pxX, pxY, pxW, pxH, true);
+                    Win32Native.MoveWindowPixels(hwnd, pxX, pxY, pxW, pxH, true, true);
                 }
             }
             catch { }

@@ -5,6 +5,7 @@ oi.log
 
 # Compiled binaries & build artifacts
 oi.exe
+oi-orca-plugin.zip
 *.exe
 *.pdb
 bin/

@@ -13,6 +13,13 @@ namespace OiApp
 {
     public class OrcaService
     {
+        private static readonly object _logLock = new object();
+
+        static OrcaService()
+        {
+            try { ServicePointManager.DefaultConnectionLimit = 16; } catch { }
+        }
+
         private readonly string _orcaBin;
         private readonly AppSettings _settings;
         private readonly object _lock = new object();
@@ -23,6 +30,12 @@ namespace OiApp
         private DateTime _lastHostRefreshUtc = DateTime.MinValue;
         private DateTime _lastTerminalRefreshUtc = DateTime.MinValue;
 
+        // Per-env resilience & idle-backoff state (P0-4, P1-1)
+        private readonly Dictionary<string, int> _envConsecutiveFails = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, int> _envConsecutiveEmpty = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, DateTime> _envLastPollUtc = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, List<AgentItem>> _lastRawItemsByEnv = new Dictionary<string, List<AgentItem>>(StringComparer.OrdinalIgnoreCase);
+
         private readonly object _bridgeLock = new object();
         private DateTime _bridgeFileMtimeUtc = DateTime.MinValue;
         private int _bridgePort = 0;
@@ -32,7 +45,7 @@ namespace OiApp
         private readonly Dictionary<string, DateTime> _completedAtUtc = new Dictionary<string, DateTime>();
         private readonly HashSet<string> _unreadAlerts = new HashSet<string>();
         private readonly Dictionary<string, long> _dismissedDone = new Dictionary<string, long>();
-        private Dictionary<string, TerminalCacheEntry> _terminalByPane = new Dictionary<string, TerminalCacheEntry>();
+        private readonly Dictionary<string, TerminalCacheEntry> _terminalByPane = new Dictionary<string, TerminalCacheEntry>();
 
         private AlertKind _activeAlert = AlertKind.None;
         private string _alertSummary = "";
@@ -41,10 +54,11 @@ namespace OiApp
         private SnapshotState _lastEmittedSnapshot = new SnapshotState();
         private bool _initialized = false;
         private int _pollRunning = 0;
+        private int _focusSeq = 0;
 
         public event Action<SnapshotState> SnapshotUpdated;
         public event Action<AlertKind, string, AgentItem> AlertTriggered;
-        public Func<IntPtr, bool> EngageShieldHandler;
+        public Func<CapturedWindowFrame, bool> EngageShieldFrameHandler;
         public Action ReleaseShieldHandler;
 
         public OrcaService(AppSettings settings)
@@ -54,22 +68,34 @@ namespace OiApp
             Log("oi started; orcaBin=" + _orcaBin);
         }
 
-        private static void Log(string msg)
+        public static string GetLogPath()
         {
-            try
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string dir = Path.Combine(localAppData, "oi");
+            return Path.Combine(dir, "oi.log");
+        }
+
+        public static void Log(string msg)
+        {
+            lock (_logLock)
             {
-                string logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "oi.log");
-                string line = string.Format("[{0:yyyy-MM-dd HH:mm:ss}] {1}{2}", DateTime.Now, msg, Environment.NewLine);
-                if (File.Exists(logPath) && new FileInfo(logPath).Length > 256 * 1024)
+                try
                 {
-                    File.WriteAllText(logPath, line, new UTF8Encoding(false));
+                    string logPath = GetLogPath();
+                    string dir = Path.GetDirectoryName(logPath);
+                    if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                    string line = string.Format("[{0:yyyy-MM-dd HH:mm:ss}] {1}{2}", DateTime.Now, msg, Environment.NewLine);
+                    if (File.Exists(logPath) && new FileInfo(logPath).Length > 256 * 1024)
+                    {
+                        File.WriteAllText(logPath, line, new UTF8Encoding(false));
+                    }
+                    else
+                    {
+                        File.AppendAllText(logPath, line, new UTF8Encoding(false));
+                    }
                 }
-                else
-                {
-                    File.AppendAllText(logPath, line, new UTF8Encoding(false));
-                }
+                catch { }
             }
-            catch { }
         }
 
         private static string ResolveOrcaBin()
@@ -83,11 +109,16 @@ namespace OiApp
             return "orca.exe";
         }
 
-        public void DismissActiveAlert()
+        public void DismissActiveAlert(string expectedKey = null)
         {
             SnapshotState snapCopy = null;
             lock (_lock)
             {
+                if (_activeAlert == AlertKind.None) return;
+                if (!string.IsNullOrEmpty(expectedKey) && _alertTarget != null && _alertTarget.UniqueKey != expectedKey)
+                {
+                    return;
+                }
                 if (_alertTarget != null) _unreadAlerts.Remove(_alertTarget.UniqueKey);
                 _activeAlert = AlertKind.None;
                 _alertSummary = "";
@@ -95,7 +126,7 @@ namespace OiApp
                 _alertExpiresUtc = DateTime.MinValue;
                 snapCopy = CloneSnapshotWithCurrentAlert(_lastEmittedSnapshot);
             }
-            EmitSnapshot(snapCopy);
+            if (snapCopy != null) EmitSnapshot(snapCopy);
         }
 
         public void TriggerTestAlert(AlertKind kind)
@@ -277,13 +308,13 @@ namespace OiApp
             if (snapCopy != null) EmitSnapshot(snapCopy);
         }
 
-        public void TriggerPollNow()
+        public void TriggerPollNow(bool forceAll = false)
         {
             if (Volatile.Read(ref _pollRunning) != 0) return;
-            Task.Run(() => PollOnceAsync());
+            Task.Run(() => PollOnceAsync(forceAll));
         }
 
-        public async Task PollOnceAsync()
+        public async Task PollOnceAsync(bool forceAll = false)
         {
             if (Interlocked.CompareExchange(ref _pollRunning, 1, 0) != 0) return;
             try
@@ -292,9 +323,9 @@ namespace OiApp
                 long nowMs = (long)(nowUtc - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
 
                 bool orcaReachable = true;
-                if ((nowUtc - _lastHostRefreshUtc).TotalSeconds >= 20 || _lastHostRefreshUtc == DateTime.MinValue)
+                if (forceAll || (nowUtc - _lastHostRefreshUtc).TotalSeconds >= 20 || _lastHostRefreshUtc == DateTime.MinValue)
                 {
-                    var hostJson = await RunOrcaJsonAsync(new[] { "host", "list", "--json" }, 4500);
+                    var hostJson = await RunOrcaJsonAsync(new[] { "host", "list", "--json" }, 4500, false).ConfigureAwait(false);
                     if (hostJson != null)
                     {
                         _lastHostRefreshUtc = nowUtc;
@@ -315,23 +346,106 @@ namespace OiApp
                 List<string> envsCopy;
                 lock (_lock) { envsCopy = new List<string>(_remoteEnvs); }
 
+                var allTargets = new List<string> { "local" };
+                allTargets.AddRange(envsCopy);
+
+                // Idle-backoff polling: poll local + active remotes every 4s, idle remotes (3+ empty polls) every 14s
+                var toPoll = new List<string>();
+                lock (_lock)
+                {
+                    foreach (string env in allTargets)
+                    {
+                        if (forceAll || env == "local")
+                        {
+                            toPoll.Add(env);
+                            continue;
+                        }
+                        int emptyCount;
+                        _envConsecutiveEmpty.TryGetValue(env, out emptyCount);
+                        DateTime lastPoll;
+                        _envLastPollUtc.TryGetValue(env, out lastPoll);
+                        double intervalSec = emptyCount >= 3 ? 14.0 : 0.0;
+                        if (intervalSec <= 0.0 || (nowUtc - lastPoll).TotalSeconds >= intervalSec)
+                        {
+                            toPoll.Add(env);
+                        }
+                    }
+                }
+
                 var tasks = new List<Task<EnvPollResult>>();
-                tasks.Add(PollEnvAgentsAsync("local"));
-                foreach (string env in envsCopy)
+                foreach (string env in toPoll)
                 {
                     tasks.Add(PollEnvAgentsAsync(env));
                 }
 
-                var results = await Task.WhenAll(tasks);
+                var results = await Task.WhenAll(tasks).ConfigureAwait(false);
 
                 bool anyOk = false;
-                var allRawItems = new List<AgentItem>();
-                foreach (var r in results)
+                var okEnvs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var droppedFailedEnvs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var targetSet = new HashSet<string>(allTargets, StringComparer.OrdinalIgnoreCase);
+
+                lock (_lock)
                 {
-                    if (r.Ok) anyOk = true;
-                    if (r.Items != null) allRawItems.AddRange(r.Items);
+                    foreach (var r in results)
+                    {
+                        _envLastPollUtc[r.EnvName] = nowUtc;
+                        if (r.Ok)
+                        {
+                            anyOk = true;
+                            okEnvs.Add(r.EnvName);
+                            _envConsecutiveFails[r.EnvName] = 0;
+                            var list = r.Items ?? new List<AgentItem>();
+                            _lastRawItemsByEnv[r.EnvName] = list;
+                            int prevEmpty;
+                            _envConsecutiveEmpty.TryGetValue(r.EnvName, out prevEmpty);
+                            bool hasActiveOrRecent = list.Any(it =>
+                                it.RawState == "working" ||
+                                it.RawState == "waiting" ||
+                                it.RawState == "blocked" ||
+                                (it.UpdatedAtMs > 0 && (nowMs - it.UpdatedAtMs) <= 6L * 60L * 1000L));
+                            _envConsecutiveEmpty[r.EnvName] = hasActiveOrRecent ? 0 : Math.Min(10, prevEmpty + 1);
+                        }
+                        else
+                        {
+                            int fails;
+                            _envConsecutiveFails.TryGetValue(r.EnvName, out fails);
+                            fails++;
+                            _envConsecutiveFails[r.EnvName] = fails;
+                            if (fails >= 3)
+                            {
+                                droppedFailedEnvs.Add(r.EnvName);
+                                _lastRawItemsByEnv.Remove(r.EnvName);
+                            }
+                        }
+                    }
+
+                    // Drop cached items for environments that are no longer connected
+                    var removedEnvs = _lastRawItemsByEnv.Keys.Where(e => !targetSet.Contains(e)).ToList();
+                    foreach (var e in removedEnvs)
+                    {
+                        _lastRawItemsByEnv.Remove(e);
+                        _envConsecutiveFails.Remove(e);
+                        _envConsecutiveEmpty.Remove(e);
+                        _envLastPollUtc.Remove(e);
+                        droppedFailedEnvs.Add(e);
+                    }
                 }
-                if (!anyOk) orcaReachable = false;
+
+                if (!anyOk && toPoll.Count > 0) orcaReachable = false;
+
+                var allRawItems = new List<AgentItem>();
+                lock (_lock)
+                {
+                    foreach (string env in allTargets)
+                    {
+                        List<AgentItem> cached;
+                        if (_lastRawItemsByEnv.TryGetValue(env, out cached) && cached != null)
+                        {
+                            allRawItems.AddRange(cached);
+                        }
+                    }
+                }
 
                 int retentionMin = _settings.DoneRetentionMinutes > 0 ? _settings.DoneRetentionMinutes : 5;
                 long retentionMs = (long)retentionMin * 60L * 1000L;
@@ -341,7 +455,8 @@ namespace OiApp
                 AgentItem newAlertTarget = null;
 
                 var visibleItems = new List<AgentItem>();
-                var activeEnvs = new HashSet<string>();
+                var activeEnvs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                SnapshotState snap;
 
                 lock (_lock)
                 {
@@ -425,12 +540,21 @@ namespace OiApp
                         }
                     }
 
-                    var staleKeys = _prevStates.Keys.Where(k => !currentKeys.Contains(k)).ToList();
+                    // P1-1 & P1-3: Only prune keys belonging to envs that responded OK (or dropped after >=3 fails)
+                    var staleKeys = _prevStates.Keys.Where(k =>
+                    {
+                        if (currentKeys.Contains(k)) return false;
+                        int colon = k.IndexOf(':');
+                        string keyEnv = colon > 0 ? k.Substring(0, colon) : "";
+                        return okEnvs.Contains(keyEnv) || droppedFailedEnvs.Contains(keyEnv) || !targetSet.Contains(keyEnv);
+                    }).ToList();
+
                     foreach (var k in staleKeys)
                     {
                         _prevStates.Remove(k);
                         _unreadAlerts.Remove(k);
                         _completedAtUtc.Remove(k);
+                        _dismissedDone.Remove(k);
                     }
 
                     if (newAlertKind != AlertKind.None)
@@ -449,30 +573,30 @@ namespace OiApp
                     }
 
                     _initialized = true;
+
+                    visibleItems.Sort((a, b) =>
+                    {
+                        int c = ((int)a.StateKind).CompareTo((int)b.StateKind);
+                        if (c != 0) return c;
+                        return b.UpdatedAtMs.CompareTo(a.UpdatedAtMs);
+                    });
+
+                    // Construct SnapshotState INSIDE lock so alert fields cannot race with DismissActiveAlert
+                    snap = new SnapshotState
+                    {
+                        Items = visibleItems,
+                        AttentionCount = visibleItems.Count(x => x.StateKind == AgentStateKind.NeedsAttention),
+                        WorkingCount = visibleItems.Count(x => x.StateKind == AgentStateKind.Working),
+                        DoneCount = visibleItems.Count(x => x.StateKind == AgentStateKind.DoneRecent),
+                        ConnectedRemoteCount = envsCopy.Count,
+                        ConnectedRemoteNames = envsCopy,
+                        ActiveAlert = _activeAlert,
+                        AlertSummary = _alertSummary,
+                        AlertTarget = _alertTarget,
+                        OrcaReachable = orcaReachable
+                    };
+                    _lastEmittedSnapshot = snap;
                 }
-
-                visibleItems.Sort((a, b) =>
-                {
-                    int c = ((int)a.StateKind).CompareTo((int)b.StateKind);
-                    if (c != 0) return c;
-                    return b.UpdatedAtMs.CompareTo(a.UpdatedAtMs);
-                });
-
-                var snap = new SnapshotState
-                {
-                    Items = visibleItems,
-                    AttentionCount = visibleItems.Count(x => x.StateKind == AgentStateKind.NeedsAttention),
-                    WorkingCount = visibleItems.Count(x => x.StateKind == AgentStateKind.Working),
-                    DoneCount = visibleItems.Count(x => x.StateKind == AgentStateKind.DoneRecent),
-                    ConnectedRemoteCount = envsCopy.Count,
-                    ConnectedRemoteNames = envsCopy,
-                    ActiveAlert = _activeAlert,
-                    AlertSummary = _alertSummary,
-                    AlertTarget = _alertTarget,
-                    OrcaReachable = orcaReachable
-                };
-
-                lock (_lock) { _lastEmittedSnapshot = snap; }
 
                 EmitSnapshot(snap);
 
@@ -482,7 +606,7 @@ namespace OiApp
                     if (alertHandler != null) alertHandler(newAlertKind, newAlertText, newAlertTarget);
                 }
 
-                var envsNeedingCache = new HashSet<string>();
+                var envsNeedingCache = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 lock (_lock)
                 {
                     foreach (var it in visibleItems)
@@ -502,11 +626,11 @@ namespace OiApp
                     ((nowUtc - _lastTerminalRefreshUtc).TotalSeconds >= 30 || _lastTerminalRefreshUtc == DateTime.MinValue))
                 {
                     _lastTerminalRefreshUtc = nowUtc;
-                    await RefreshTerminalsAsync(activeEnvs.ToList());
+                    await RefreshTerminalsAsync(activeEnvs.ToList()).ConfigureAwait(false);
                 }
                 else if (envsNeedingCache.Count > 0)
                 {
-                    await RefreshTerminalsAsync(envsNeedingCache.ToList());
+                    await RefreshTerminalsAsync(envsNeedingCache.ToList()).ConfigureAwait(false);
                 }
             }
             catch { }
@@ -520,18 +644,28 @@ namespace OiApp
         {
             try
             {
-                var tasks = new List<Task<List<TerminalCacheEntry>>>();
+                var tasks = new List<Task<KeyValuePair<string, List<TerminalCacheEntry>>>>();
                 foreach (string env in targetEnvs)
                 {
-                    tasks.Add(FetchEnvTerminalsAsync(env));
+                    string captured = env;
+                    tasks.Add(Task.Run(async () =>
+                    {
+                        var list = await FetchEnvTerminalsAsync(captured, false).ConfigureAwait(false);
+                        return new KeyValuePair<string, List<TerminalCacheEntry>>(captured, list);
+                    }));
                 }
-                var lists = await Task.WhenAll(tasks);
+                var results = await Task.WhenAll(tasks).ConfigureAwait(false);
                 lock (_lock)
                 {
-                    foreach (var list in lists)
+                    foreach (var kv in results)
                     {
-                        if (list == null) continue;
-                        foreach (var t in list)
+                        if (kv.Value == null) continue;
+                        // P1-3: Prune old terminal entries for this env before inserting fresh handles
+                        string prefix = kv.Key + ":";
+                        var oldKeys = _terminalByPane.Keys.Where(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).ToList();
+                        foreach (var okKey in oldKeys) _terminalByPane.Remove(okKey);
+
+                        foreach (var t in kv.Value)
                         {
                             if (!string.IsNullOrEmpty(t.TabId) && !string.IsNullOrEmpty(t.LeafId))
                             {
@@ -587,6 +721,16 @@ namespace OiApp
             catch
             {
                 return false;
+            }
+        }
+
+        private void InvalidateBridgeCache()
+        {
+            lock (_bridgeLock)
+            {
+                _bridgeFileMtimeUtc = DateTime.MinValue;
+                _bridgePort = 0;
+                _bridgeToken = "";
             }
         }
 
@@ -652,14 +796,11 @@ namespace OiApp
                 catch (WebException wex)
                 {
                     sw.Stop();
-                    var httpResp = wex.Response as HttpWebResponse;
-                    if (httpResp == null)
+                    using (var httpResp = wex.Response as HttpWebResponse)
                     {
-                        // Connection failed (bridge restarted or closed); clear cached port so next call re-reads bridge.json
-                        lock (_bridgeLock)
+                        if (httpResp == null || httpResp.StatusCode == HttpStatusCode.Unauthorized)
                         {
-                            _bridgeFileMtimeUtc = DateTime.MinValue;
-                            _bridgePort = 0;
+                            InvalidateBridgeCache();
                         }
                     }
                 }
@@ -674,26 +815,37 @@ namespace OiApp
             public bool Already;
         }
 
-        private async Task<WorkspaceWaitResult> WaitForWorkspaceViaBridgeAsync(AgentItem item, int timeoutMs)
+        private async Task<WorkspaceWaitResult> WaitForWorkspaceViaBridgeAsync(AgentItem item, int timeoutMs, CancellationToken ct)
         {
             int port;
             string token;
             if (!TryLoadBridgeEndpoint(out port, out token)) return new WorkspaceWaitResult();
 
+            string envId = "";
+            lock (_lock)
+            {
+                _envIds.TryGetValue(item.EnvName ?? "", out envId);
+            }
+
             return await Task.Run(() =>
             {
+                HttpWebRequest req = null;
+                CancellationTokenRegistration reg = default(CancellationTokenRegistration);
                 try
                 {
+                    if (ct.IsCancellationRequested) return new WorkspaceWaitResult();
                     var payload = new Dictionary<string, object>
                     {
                         { "worktreeId", item.WorktreeId ?? "" },
+                        { "envName", item.EnvName ?? "" },
+                        { "envId", envId ?? "" },
                         { "workspaceName", item.Workspace ?? "" },
                         { "timeoutMs", timeoutMs }
                     };
                     var ser = new JavaScriptSerializer();
                     byte[] bodyBytes = Encoding.UTF8.GetBytes(ser.Serialize(payload));
 
-                    var req = (HttpWebRequest)WebRequest.Create(string.Format("http://127.0.0.1:{0}/wait-workspace", port));
+                    req = (HttpWebRequest)WebRequest.Create(string.Format("http://127.0.0.1:{0}/wait-workspace", port));
                     req.Method = "POST";
                     req.Proxy = null;
                     req.KeepAlive = true;
@@ -702,6 +854,9 @@ namespace OiApp
                     req.ContentType = "application/json; charset=utf-8";
                     req.ContentLength = bodyBytes.Length;
                     req.Headers["X-Oi-Token"] = token;
+
+                    HttpWebRequest capturedReq = req;
+                    reg = ct.Register(() => { try { capturedReq.Abort(); } catch { } });
 
                     using (var reqStream = req.GetRequestStream())
                     {
@@ -720,9 +875,28 @@ namespace OiApp
                         };
                     }
                 }
+                catch (WebException wex)
+                {
+                    using (var httpResp = wex.Response as HttpWebResponse)
+                    {
+                        if (httpResp == null && !ct.IsCancellationRequested)
+                        {
+                            InvalidateBridgeCache();
+                        }
+                        else if (httpResp != null && httpResp.StatusCode == HttpStatusCode.Unauthorized)
+                        {
+                            InvalidateBridgeCache();
+                        }
+                    }
+                    return new WorkspaceWaitResult();
+                }
                 catch
                 {
                     return new WorkspaceWaitResult();
+                }
+                finally
+                {
+                    reg.Dispose();
                 }
             }).ConfigureAwait(false);
         }
@@ -730,6 +904,7 @@ namespace OiApp
         public async Task<bool> FocusSessionAsync(AgentItem item)
         {
             if (item == null) return false;
+            int mySeq = Interlocked.Increment(ref _focusSeq);
             MarkItemSeen(item.UniqueKey);
 
             string fgBefore = Win32Native.GetForegroundProcessName();
@@ -737,10 +912,11 @@ namespace OiApp
             bool orcaAlreadyActive = Win32Native.IsOrcaForegroundAndVisible();
             bool isRemote = item.EnvName != "local";
             int fallbackMs = isRemote ? 1400 : 350;
-            bool raised = orcaAlreadyActive;
+            int raised = orcaAlreadyActive ? 1 : 0;
             bool shielded = false;
             int dipCount = 0;
             CancellationTokenSource dipWatchCts = null;
+            CancellationTokenSource wsWaitCts = null;
             var fallbackCts = new CancellationTokenSource();
 
             if (!orcaAlreadyActive)
@@ -750,9 +926,8 @@ namespace OiApp
                     try
                     {
                         await Task.Delay(fallbackMs, fallbackCts.Token).ConfigureAwait(false);
-                        if (!raised)
+                        if (Volatile.Read(ref _focusSeq) == mySeq && Interlocked.CompareExchange(ref raised, 1, 0) == 0)
                         {
-                            raised = true;
                             bool rOk = Win32Native.RaiseOrcaWindow();
                             Log(string.Format("raise-fallback env={0} ok={1} fgAfter={2}", item.EnvName, rOk, Win32Native.GetForegroundProcessName()));
                         }
@@ -763,7 +938,6 @@ namespace OiApp
 
             try
             {
-                // Look up cached terminal handle (0ms)
                 TerminalCacheEntry cachedEntry = null;
                 string lookupKey = "";
                 string tabId = "";
@@ -783,17 +957,16 @@ namespace OiApp
                     }
                 }
 
-                // Fast Path 1: Local Orca companion bridge plugin (~5-15ms direct desktop switch for local runtime)
+                // Fast Path 1: Local Orca companion bridge plugin (~5-15ms direct desktop switch)
                 if (!isRemote)
                 {
                     bool bridged = await TryFocusViaBridgeAsync(item, cachedEntry != null ? cachedEntry.Handle : "").ConfigureAwait(false);
                     if (bridged)
                     {
                         fallbackCts.Cancel();
-                        if (!raised)
+                        if (Volatile.Read(ref _focusSeq) == mySeq && Interlocked.CompareExchange(ref raised, 1, 0) == 0)
                         {
                             await Task.Delay(25).ConfigureAwait(false);
-                            raised = true;
                             bool rOk = Win32Native.RaiseOrcaWindow();
                             Log(string.Format("raise-local ok={0} fgBefore={1} fgAfter={2}", rOk, fgBefore, Win32Native.GetForegroundProcessName()));
                         }
@@ -802,39 +975,43 @@ namespace OiApp
                 }
 
                 // Path 2: Priority CLI express lane (bypasses background poll _cliGate)
-                // Always arm oi-bridge /wait-workspace for remote switches so we know the exact ms
-                // Orca Desktop finishes switching workspaces (both when backgrounded AND when foregrounded).
-                Task<WorkspaceWaitResult> wsWaitTask = isRemote
-                    ? WaitForWorkspaceViaBridgeAsync(item, 1300)
-                    : null;
-
-                // When Orca is ALREADY foreground and we are running a remote terminal switch,
-                // engage a pixel-perfect click-through crossfade shield over Orca's bounds so
-                // Orca Desktop's Electron focus-blink never exposes windows behind Orca.
-                if (isRemote && orcaAlreadyActive && orcaHwnd != IntPtr.Zero && EngageShieldHandler != null)
+                Task<WorkspaceWaitResult> wsWaitTask = null;
+                if (isRemote)
                 {
-                    shielded = EngageShieldHandler(orcaHwnd);
-                    if (shielded)
+                    wsWaitCts = new CancellationTokenSource();
+                    wsWaitTask = WaitForWorkspaceViaBridgeAsync(item, 1300, wsWaitCts.Token);
+                }
+
+                // P0-1: Capture Orca's current pixels on a BACKGROUND thread (never blocking UI thread/hooks),
+                // then show the on-demand click-through crossfade shield while remote terminal switch runs.
+                if (isRemote && orcaAlreadyActive && orcaHwnd != IntPtr.Zero && EngageShieldFrameHandler != null)
+                {
+                    CapturedWindowFrame captured = await TransitionShieldWindow.CaptureFrameAsync(orcaHwnd).ConfigureAwait(false);
+                    if (captured != null && Volatile.Read(ref _focusSeq) == mySeq)
                     {
-                        dipWatchCts = new CancellationTokenSource();
-                        var watchToken = dipWatchCts.Token;
-                        var unusedWatch = Task.Run(async () =>
+                        shielded = EngageShieldFrameHandler(captured);
+                        if (shielded)
                         {
-                            try
+                            dipWatchCts = new CancellationTokenSource();
+                            var watchToken = dipWatchCts.Token;
+                            var unusedWatch = Task.Run(async () =>
                             {
-                                while (!watchToken.IsCancellationRequested)
+                                try
                                 {
-                                    if (!Win32Native.IsWindowVisible(orcaHwnd) ||
-                                        Win32Native.IsIconic(orcaHwnd) ||
-                                        Win32Native.GetForegroundWindow() != orcaHwnd)
+                                    while (!watchToken.IsCancellationRequested)
                                     {
-                                        Interlocked.Increment(ref dipCount);
+                                        if (!Win32Native.IsWindowVisible(orcaHwnd) ||
+                                            Win32Native.IsIconic(orcaHwnd) ||
+                                            Win32Native.GetForegroundWindow() != orcaHwnd)
+                                        {
+                                            Interlocked.Increment(ref dipCount);
+                                        }
+                                        await Task.Delay(20, watchToken).ConfigureAwait(false);
                                     }
-                                    await Task.Delay(20, watchToken).ConfigureAwait(false);
                                 }
-                            }
-                            catch { }
-                        });
+                                catch { }
+                            });
+                        }
                     }
                 }
 
@@ -858,20 +1035,32 @@ namespace OiApp
 
                     if (entry != null && !string.IsNullOrEmpty(entry.Handle))
                     {
-                        var args = new List<string> { "terminal", "switch" };
-                        if (isRemote)
-                        {
-                            args.Add("--environment");
-                            args.Add(item.EnvName);
-                        }
-                        args.Add("--terminal");
-                        args.Add(entry.Handle);
-                        args.Add("--json");
-
+                        var args = BuildTerminalSwitchArgs(isRemote, item.EnvName, entry.Handle);
                         var sw = Stopwatch.StartNew();
-                        var res = await RunOrcaJsonAsync(args.ToArray(), 5000, true).ConfigureAwait(false);
+                        var res = await RunOrcaJsonAsync(args, 5000, true).ConfigureAwait(false);
                         sw.Stop();
                         bool ok = res != null && GetBool(res, "ok");
+
+                        // P1-3: If a cached handle went stale, evict it, refresh once, and retry exact pane switch
+                        if (!ok && cacheHit)
+                        {
+                            lock (_lock) { _terminalByPane.Remove(lookupKey); }
+                            var fresh = await FetchEnvTerminalsAsync(item.EnvName, true).ConfigureAwait(false);
+                            if (fresh != null)
+                            {
+                                var retryEntry = fresh.FirstOrDefault(t => t.TabId == tabId && t.LeafId == leafId);
+                                if (retryEntry != null && !string.IsNullOrEmpty(retryEntry.Handle))
+                                {
+                                    lock (_lock) { _terminalByPane[lookupKey] = retryEntry; }
+                                    args = BuildTerminalSwitchArgs(isRemote, item.EnvName, retryEntry.Handle);
+                                    sw.Restart();
+                                    res = await RunOrcaJsonAsync(args, 5000, true).ConfigureAwait(false);
+                                    sw.Stop();
+                                    ok = res != null && GetBool(res, "ok");
+                                }
+                            }
+                        }
+
                         var resultDict = GetDict(res, "result");
                         var focusDict = GetDict(resultDict, "focus");
                         bool navigated = focusDict == null || GetBool(focusDict, "navigated");
@@ -890,43 +1079,47 @@ namespace OiApp
                                 wsMatched = wsWaitTask.Result.Matched;
                                 wsAlready = wsWaitTask.Result.Already;
                             }
+                            else if (wsWaitCts != null)
+                            {
+                                wsWaitCts.Cancel();
+                            }
                         }
 
                         fallbackCts.Cancel();
+                        bool isLatest = Volatile.Read(ref _focusSeq) == mySeq;
                         bool raiseOk = true;
-                        if (ok && shielded)
+                        if (ok && isLatest && shielded)
                         {
-                            // Wait briefly for Electron/xterm to finish painting & settle its focus-blink
-                            // underneath the opaque shield, then ensure Orca is visible/active before crossfade.
                             int settleMs = (wsMatched && !wsAlready) ? 70 : 220;
                             await Task.Delay(settleMs).ConfigureAwait(false);
-                            if (!Win32Native.IsOrcaForegroundAndVisible())
+                            if (Volatile.Read(ref _focusSeq) == mySeq && !Win32Native.IsOrcaForegroundAndVisible())
                             {
                                 raiseOk = Win32Native.RaiseOrcaWindow();
                             }
                         }
-                        else if (ok && !raised)
+                        else if (ok && isLatest && Interlocked.CompareExchange(ref raised, 1, 0) == 0)
                         {
                             await Task.Delay(wsMatched ? 25 : 40).ConfigureAwait(false);
-                            raised = true;
-                            raiseOk = Win32Native.RaiseOrcaWindow();
+                            if (Volatile.Read(ref _focusSeq) == mySeq)
+                            {
+                                raiseOk = Win32Native.RaiseOrcaWindow();
+                            }
                         }
 
-                        // If Orca Desktop didn't navigate while occluded behind another app, retry switch once now that Orca is foreground
-                        if (ok && !navigated)
+                        if (ok && !navigated && Volatile.Read(ref _focusSeq) == mySeq)
                         {
-                            var retryRes = await RunOrcaJsonAsync(args.ToArray(), 5000, true).ConfigureAwait(false);
+                            var retryRes = await RunOrcaJsonAsync(args, 5000, true).ConfigureAwait(false);
                             var rDict = GetDict(retryRes, "result");
                             var fDict = GetDict(rDict, "focus");
                             bool retryNav = fDict == null || GetBool(fDict, "navigated");
                             Log(string.Format("switch-retry env={0} nav={1}", item.EnvName, retryNav));
                         }
 
-                        if (dipWatchCts != null) { dipWatchCts.Cancel(); }
+                        if (dipWatchCts != null) dipWatchCts.Cancel();
                         if (shielded)
                         {
                             shielded = false;
-                            if (ReleaseShieldHandler != null) ReleaseShieldHandler();
+                            if (Volatile.Read(ref _focusSeq) == mySeq && ReleaseShieldHandler != null) ReleaseShieldHandler();
                         }
 
                         Log(string.Format("switch env={0} ok={1} nav={2} ms={3} wsMatch={4}(alr={5},+{6}ms) dips={7} cache={8} fgBefore={9} raiseOk={10} fgAfter={11}",
@@ -949,11 +1142,13 @@ namespace OiApp
                     sw.Stop();
                     fallbackCts.Cancel();
                     bool raiseOk = true;
-                    if (!raised)
+                    if (Volatile.Read(ref _focusSeq) == mySeq && Interlocked.CompareExchange(ref raised, 1, 0) == 0)
                     {
                         await Task.Delay(35).ConfigureAwait(false);
-                        raised = true;
-                        raiseOk = Win32Native.RaiseOrcaWindow();
+                        if (Volatile.Read(ref _focusSeq) == mySeq)
+                        {
+                            raiseOk = Win32Native.RaiseOrcaWindow();
+                        }
                     }
                     Log(string.Format("activate env={0} ok={1} ms={2} fgBefore={3} raiseOk={4} fgAfter={5}",
                         item.EnvName, actRes != null && GetBool(actRes, "ok"), sw.ElapsedMilliseconds, fgBefore, raiseOk, Win32Native.GetForegroundProcessName()));
@@ -963,28 +1158,47 @@ namespace OiApp
             catch { }
             finally
             {
+                if (wsWaitCts != null)
+                {
+                    try { wsWaitCts.Cancel(); } catch { }
+                    wsWaitCts.Dispose();
+                }
                 if (dipWatchCts != null)
                 {
-                    dipWatchCts.Cancel();
+                    try { dipWatchCts.Cancel(); } catch { }
                     dipWatchCts.Dispose();
                 }
-                if (shielded && ReleaseShieldHandler != null)
+                if (shielded && Volatile.Read(ref _focusSeq) == mySeq && ReleaseShieldHandler != null)
                 {
                     ReleaseShieldHandler();
                 }
                 fallbackCts.Cancel();
                 fallbackCts.Dispose();
-                if (!raised)
+                if (Volatile.Read(ref _focusSeq) == mySeq && Interlocked.CompareExchange(ref raised, 1, 0) == 0)
                 {
-                    raised = true;
                     Win32Native.RaiseOrcaWindow();
                 }
             }
             return false;
         }
 
+        private static string[] BuildTerminalSwitchArgs(bool isRemote, string envName, string handle)
+        {
+            var args = new List<string> { "terminal", "switch" };
+            if (isRemote)
+            {
+                args.Add("--environment");
+                args.Add(envName);
+            }
+            args.Add("--terminal");
+            args.Add(handle);
+            args.Add("--json");
+            return args.ToArray();
+        }
+
         private class EnvPollResult
         {
+            public string EnvName;
             public bool Ok;
             public List<AgentItem> Items;
         }
@@ -995,8 +1209,8 @@ namespace OiApp
                 ? new[] { "agent", "list", "--json" }
                 : new[] { "agent", "list", "--environment", envName, "--json" };
 
-            var dict = await RunOrcaJsonAsync(args, 5000);
-            if (dict == null || !GetBool(dict, "ok")) return new EnvPollResult { Ok = false };
+            var dict = await RunOrcaJsonAsync(args, 5000, false).ConfigureAwait(false);
+            if (dict == null || !GetBool(dict, "ok")) return new EnvPollResult { EnvName = envName, Ok = false };
 
             var items = new List<AgentItem>();
             var result = GetDict(dict, "result");
@@ -1031,16 +1245,16 @@ namespace OiApp
                     });
                 }
             }
-            return new EnvPollResult { Ok = true, Items = items };
+            return new EnvPollResult { EnvName = envName, Ok = true, Items = items };
         }
 
-        private async Task<List<TerminalCacheEntry>> FetchEnvTerminalsAsync(string envName, bool bypassGate = false)
+        private async Task<List<TerminalCacheEntry>> FetchEnvTerminalsAsync(string envName, bool bypassGate)
         {
             var args = envName == "local"
                 ? new[] { "terminal", "list", "--json" }
                 : new[] { "terminal", "list", "--environment", envName, "--json" };
 
-            var dict = await RunOrcaJsonAsync(args, 5000, bypassGate);
+            var dict = await RunOrcaJsonAsync(args, 5000, bypassGate).ConfigureAwait(false);
             if (dict == null || !GetBool(dict, "ok")) return null;
 
             var list = new List<TerminalCacheEntry>();
@@ -1076,15 +1290,21 @@ namespace OiApp
             var hosts = GetList(result, "hosts");
             if (hosts == null) return envs;
 
+            // P1-2: Distinguish "no ssh entries exist at all" vs "ssh entries exist and all are disconnected"
+            bool hasAnySsh = false;
             var connectedSsh = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var obj in hosts)
             {
                 var h = obj as Dictionary<string, object>;
                 if (h == null) continue;
-                if (GetString(h, "kind") == "ssh" && GetBool(h, "connected"))
+                if (GetString(h, "kind") == "ssh")
                 {
-                    string name = GetString(h, "name");
-                    if (!string.IsNullOrEmpty(name)) connectedSsh.Add(name);
+                    hasAnySsh = true;
+                    if (GetBool(h, "connected"))
+                    {
+                        string name = GetString(h, "name");
+                        if (!string.IsNullOrEmpty(name)) connectedSsh.Add(name);
+                    }
                 }
             }
 
@@ -1100,7 +1320,7 @@ namespace OiApp
                     {
                         envIds[name] = id;
                     }
-                    if (!string.IsNullOrEmpty(name) && (connectedSsh.Count == 0 || connectedSsh.Contains(name)))
+                    if (!string.IsNullOrEmpty(name) && (!hasAnySsh || connectedSsh.Contains(name)))
                     {
                         if (!envs.Contains(name)) envs.Add(name);
                     }
@@ -1109,51 +1329,77 @@ namespace OiApp
             return envs;
         }
 
-        private async Task<Dictionary<string, object>> RunOrcaJsonAsync(string[] args, int timeoutMs, bool bypassGate = false)
+        // P0-4: Fully asynchronous, bounded-timeout process runner (zero ThreadPool blocking,
+        // zero parameterless WaitForExit() deadlock on inherited stdout/stderr handles).
+        private async Task<Dictionary<string, object>> RunOrcaJsonAsync(string[] args, int timeoutMs, bool bypassGate)
         {
             if (!bypassGate) await _cliGate.WaitAsync().ConfigureAwait(false);
             try
             {
-                return await Task.Run(() =>
+                var psi = new ProcessStartInfo
                 {
-                    try
+                    FileName = _orcaBin,
+                    Arguments = BuildArgs(args),
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8,
+                    CreateNoWindow = true
+                };
+
+                using (var p = new Process { StartInfo = psi, EnableRaisingEvents = true })
+                {
+                    var exitedTcs = new TaskCompletionSource<bool>();
+                    var outEofTcs = new TaskCompletionSource<bool>();
+                    var errEofTcs = new TaskCompletionSource<bool>();
+                    var sbOut = new StringBuilder();
+                    var sbLock = new object();
+
+                    p.Exited += (s, e) => exitedTcs.TrySetResult(true);
+                    p.OutputDataReceived += (s, e) =>
                     {
-                        var psi = new ProcessStartInfo
+                        if (e.Data == null)
                         {
-                            FileName = _orcaBin,
-                            Arguments = BuildArgs(args),
-                            UseShellExecute = false,
-                            RedirectStandardOutput = true,
-                            RedirectStandardError = true,
-                            StandardOutputEncoding = Encoding.UTF8,
-                            StandardErrorEncoding = Encoding.UTF8,
-                            CreateNoWindow = true
-                        };
-                        using (var p = Process.Start(psi))
-                        {
-                            if (p == null) return null;
-                            var sbOut = new StringBuilder();
-                            p.OutputDataReceived += (s, e) => { if (e.Data != null) sbOut.AppendLine(e.Data); };
-                            p.ErrorDataReceived += (s, e) => { };
-                            p.BeginOutputReadLine();
-                            p.BeginErrorReadLine();
-                            if (!p.WaitForExit(timeoutMs))
-                            {
-                                try { p.Kill(); } catch { }
-                                return null;
-                            }
-                            p.WaitForExit();
-                            string stdout = sbOut.ToString();
-                            if (string.IsNullOrEmpty(stdout)) return null;
-                            var ser = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
-                            return ser.Deserialize<Dictionary<string, object>>(stdout);
+                            outEofTcs.TrySetResult(true);
                         }
-                    }
-                    catch
+                        else
+                        {
+                            lock (sbLock) { sbOut.AppendLine(e.Data); }
+                        }
+                    };
+                    p.ErrorDataReceived += (s, e) =>
                     {
+                        if (e.Data == null) errEofTcs.TrySetResult(true);
+                    };
+
+                    if (!p.Start()) return null;
+                    p.BeginOutputReadLine();
+                    p.BeginErrorReadLine();
+
+                    if (p.HasExited) exitedTcs.TrySetResult(true);
+
+                    var allDone = Task.WhenAll(exitedTcs.Task, outEofTcs.Task, errEofTcs.Task);
+                    var completed = await Task.WhenAny(allDone, Task.Delay(timeoutMs)).ConfigureAwait(false);
+                    if (completed != allDone)
+                    {
+                        try { p.CancelOutputRead(); } catch { }
+                        try { p.CancelErrorRead(); } catch { }
+                        try { if (!p.HasExited) p.Kill(); } catch { }
                         return null;
                     }
-                }).ConfigureAwait(false);
+
+                    string stdout;
+                    lock (sbLock) { stdout = sbOut.ToString(); }
+                    if (string.IsNullOrEmpty(stdout)) return null;
+
+                    var ser = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
+                    return ser.Deserialize<Dictionary<string, object>>(stdout);
+                }
+            }
+            catch
+            {
+                return null;
             }
             finally
             {
@@ -1161,17 +1407,66 @@ namespace OiApp
             }
         }
 
+        // P0-3: Strict Windows CommandLineToArgvW-compliant escaping (handles trailing backslashes,
+        // backslash+quote sequences, and strips control characters \0/\r/\n).
         private static string BuildArgs(string[] args)
         {
             var sb = new StringBuilder();
             for (int i = 0; i < args.Length; i++)
             {
                 if (i > 0) sb.Append(' ');
-                string a = args[i] ?? "";
-                bool quote = a.Length == 0 || a.IndexOfAny(new[] { ' ', '\t', '"' }) >= 0;
-                if (!quote) sb.Append(a);
-                else sb.Append('"').Append(a.Replace("\"", "\\\"")).Append('"');
+                sb.Append(QuoteWin32Arg(args[i] ?? ""));
             }
+            return sb.ToString();
+        }
+
+        private static string QuoteWin32Arg(string arg)
+        {
+            if (arg.IndexOf('\0') >= 0 || arg.IndexOf('\r') >= 0 || arg.IndexOf('\n') >= 0)
+            {
+                arg = arg.Replace("\0", "").Replace("\r", " ").Replace("\n", " ");
+            }
+            if (arg.Length == 0) return "\"\"";
+            bool needsQuotes = false;
+            for (int i = 0; i < arg.Length; i++)
+            {
+                char c = arg[i];
+                if (c == ' ' || c == '\t' || c == '"')
+                {
+                    needsQuotes = true;
+                    break;
+                }
+            }
+            if (!needsQuotes) return arg;
+
+            var sb = new StringBuilder(arg.Length + 8);
+            sb.Append('"');
+            int backslashes = 0;
+            for (int i = 0; i < arg.Length; i++)
+            {
+                char c = arg[i];
+                if (c == '\\')
+                {
+                    backslashes++;
+                }
+                else if (c == '"')
+                {
+                    sb.Append('\\', backslashes * 2 + 1);
+                    sb.Append('"');
+                    backslashes = 0;
+                }
+                else
+                {
+                    if (backslashes > 0)
+                    {
+                        sb.Append('\\', backslashes);
+                        backslashes = 0;
+                    }
+                    sb.Append(c);
+                }
+            }
+            if (backslashes > 0) sb.Append('\\', backslashes * 2);
+            sb.Append('"');
             return sb.ToString();
         }
 

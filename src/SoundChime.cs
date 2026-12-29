@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Media;
+using System.Threading.Tasks;
 
 namespace OiApp
 {
@@ -8,6 +9,8 @@ namespace OiApp
     {
         private static readonly byte[] DoneWav = BuildTwoToneChime(783.99, 1046.50, 0.11, 0.17, 0.16);
         private static readonly byte[] AttentionWav = BuildTwoToneChime(880.00, 1174.66, 0.10, 0.16, 0.20);
+        private static readonly object _throttleLock = new object();
+        private static readonly object _playLock = new object();
         private static DateTime _lastPlayedUtc = DateTime.MinValue;
 
         public static void PlayDone(bool muted)
@@ -24,19 +27,30 @@ namespace OiApp
 
         private static void PlayBytes(byte[] wav)
         {
-            try
+            DateTime now = DateTime.UtcNow;
+            lock (_throttleLock)
             {
-                DateTime now = DateTime.UtcNow;
                 if ((now - _lastPlayedUtc).TotalMilliseconds < 1200) return;
                 _lastPlayedUtc = now;
-
-                using (var ms = new MemoryStream(wav, false))
-                using (var player = new SoundPlayer(ms))
-                {
-                    player.Play();
-                }
             }
-            catch { }
+
+            // Use PlaySync on a background worker so the WAV buffer stays pinned & alive
+            // for the entire ~300ms winmm playback duration without blocking the UI thread.
+            Task.Run(() =>
+            {
+                lock (_playLock)
+                {
+                    try
+                    {
+                        using (var ms = new MemoryStream(wav, false))
+                        using (var player = new SoundPlayer(ms))
+                        {
+                            player.PlaySync();
+                        }
+                    }
+                    catch { }
+                }
+            });
         }
 
         private static byte[] BuildTwoToneChime(double freq1, double freq2, double dur1Sec, double dur2Sec, double volume)

@@ -4,9 +4,11 @@ using System.Runtime.InteropServices;
 
 namespace OiApp
 {
-    // Global lightweight WH_KEYBOARD_LL listener for Ctrl+O+I and Ctrl+I+O
-    // Supports both simultaneous chord (Ctrl+O+I held together) and quick
-    // sequential chord while holding Ctrl (Ctrl+O then I, or Ctrl+I then O).
+    // Global lightweight WH_KEYBOARD_LL listener for Ctrl+O+I and Ctrl+I+O.
+    // Supports simultaneous or quick sequential chord while holding Ctrl.
+    // Cross-checks live physical key state via GetAsyncKeyState to prevent stuck keys
+    // after UAC elevation / Win+L lock screen, and checks modifiers so Ctrl+Shift+Esc
+    // or AltGr chords are never intercepted.
     public class GlobalHotkeyMonitor : IDisposable
     {
         private readonly Win32Native.LowLevelKeyboardProc _proc; // keep rooted against GC
@@ -36,6 +38,14 @@ namespace OiApp
             }
         }
 
+        public void ResetState()
+        {
+            _oDown = false;
+            _iDown = false;
+            _lastCtrlO = DateTime.MinValue;
+            _lastCtrlI = DateTime.MinValue;
+        }
+
         private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
             if (nCode >= 0)
@@ -46,7 +56,12 @@ namespace OiApp
                 bool isDown = (msg == Win32Native.WM_KEYDOWN || msg == Win32Native.WM_SYSKEYDOWN);
                 bool isUp = (msg == Win32Native.WM_KEYUP || msg == Win32Native.WM_SYSKEYUP);
 
-                if (isDown && (vkCode == Win32Native.VK_BACK || vkCode == Win32Native.VK_ESCAPE || vkCode == Win32Native.VK_BROWSER_BACK))
+                // Only intercept bare Backspace / Esc / BrowserBack (never Ctrl+Shift+Esc, Ctrl+Backspace, Alt+Esc)
+                if (isDown &&
+                    (vkCode == Win32Native.VK_BACK || vkCode == Win32Native.VK_ESCAPE || vkCode == Win32Native.VK_BROWSER_BACK) &&
+                    !Win32Native.IsCtrlPressed() &&
+                    !Win32Native.IsAltPressed() &&
+                    !Win32Native.IsShiftPressed())
                 {
                     var check = IsPanelOpenCheck;
                     if (check != null && check())
@@ -66,10 +81,12 @@ namespace OiApp
                     else if (isDown && !_oDown)
                     {
                         _oDown = true;
-                        if (Win32Native.IsCtrlPressed())
+                        if (Win32Native.IsCtrlPressed() && !Win32Native.IsAltPressed())
                         {
                             DateTime now = DateTime.UtcNow;
-                            bool chordComplete = _iDown || (now - _lastCtrlI).TotalMilliseconds <= SequentialWindowMs;
+                            bool iHeld = _iDown && Win32Native.IsKeyPhysicallyDown(Win32Native.VK_I);
+                            if (!iHeld) _iDown = false;
+                            bool chordComplete = iHeld || (now - _lastCtrlI).TotalMilliseconds <= SequentialWindowMs;
                             if (chordComplete)
                             {
                                 _lastCtrlO = DateTime.MinValue;
@@ -79,7 +96,7 @@ namespace OiApp
                                     _lastFired = now;
                                     FireAsync();
                                 }
-                                return (IntPtr)1; // swallow second chord key
+                                return (IntPtr)1;
                             }
                             _lastCtrlO = now;
                         }
@@ -94,10 +111,12 @@ namespace OiApp
                     else if (isDown && !_iDown)
                     {
                         _iDown = true;
-                        if (Win32Native.IsCtrlPressed())
+                        if (Win32Native.IsCtrlPressed() && !Win32Native.IsAltPressed())
                         {
                             DateTime now = DateTime.UtcNow;
-                            bool chordComplete = _oDown || (now - _lastCtrlO).TotalMilliseconds <= SequentialWindowMs;
+                            bool oHeld = _oDown && Win32Native.IsKeyPhysicallyDown(Win32Native.VK_O);
+                            if (!oHeld) _oDown = false;
+                            bool chordComplete = oHeld || (now - _lastCtrlO).TotalMilliseconds <= SequentialWindowMs;
                             if (chordComplete)
                             {
                                 _lastCtrlO = DateTime.MinValue;
@@ -107,7 +126,7 @@ namespace OiApp
                                     _lastFired = now;
                                     FireAsync();
                                 }
-                                return (IntPtr)1; // swallow second chord key
+                                return (IntPtr)1;
                             }
                             _lastCtrlI = now;
                         }

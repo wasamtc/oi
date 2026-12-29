@@ -21,8 +21,14 @@ namespace OiApp
         public const uint SWP_NOOWNERZORDER = 0x0200;
         public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
         public static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
+
+        public const uint INPUT_KEYBOARD = 1;
         public const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
         public const uint KEYEVENTF_KEYUP = 0x0002;
+
+        // UI-thread marshaling hook registered by Program so AttachThreadInput & SetForegroundWindow
+        // always execute on a thread that owns a real Win32 message queue.
+        public static Action<Action> UiThreadInvoke;
 
         [StructLayout(LayoutKind.Sequential)]
         public struct POINT
@@ -30,6 +36,53 @@ namespace OiApp
             public int X;
             public int Y;
         }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct INPUT
+        {
+            public uint type;
+            public INPUTUNION U;
+        }
+
+        [StructLayout(LayoutKind.Explicit)]
+        private struct INPUTUNION
+        {
+            [FieldOffset(0)] public MOUSEINPUT mi;
+            [FieldOffset(0)] public KEYBDINPUT ki;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MOUSEINPUT
+        {
+            public int dx;
+            public int dy;
+            public uint mouseData;
+            public uint dwFlags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct KEYBDINPUT
+        {
+            public ushort wVk;
+            public ushort wScan;
+            public uint dwFlags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
 
         [DllImport("shcore.dll")]
         public static extern int SetProcessDpiAwareness(int value);
@@ -79,6 +132,9 @@ namespace OiApp
         [DllImport("user32.dll", SetLastError = true)]
         public static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
 
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
         [DllImport("user32.dll")]
         public static extern short GetAsyncKeyState(int vKey);
 
@@ -96,15 +152,6 @@ namespace OiApp
         [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
         public static extern IntPtr GetModuleHandle(string lpModuleName);
 
-        [StructLayout(LayoutKind.Sequential)]
-        public struct RECT
-        {
-            public int Left;
-            public int Top;
-            public int Right;
-            public int Bottom;
-        }
-
         [DllImport("user32.dll")]
         public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 
@@ -119,6 +166,9 @@ namespace OiApp
 
         [DllImport("gdi32.dll")]
         public static extern bool DeleteObject(IntPtr hObject);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool DestroyIcon(IntPtr hIcon);
 
         public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
         public const uint PW_RENDERFULLCONTENT = 0x00000002;
@@ -135,60 +185,42 @@ namespace OiApp
         public const int WM_XBUTTONDOWN = 0x020B;
 
         public const int VK_BACK = 0x08;
-        public const int VK_ESCAPE = 0x1B;
-        public const int VK_BROWSER_BACK = 0xA6;
+        public const int VK_SHIFT = 0x10;
         public const int VK_CONTROL = 0x11;
         public const int VK_MENU = 0x12; // Alt key
+        public const int VK_ESCAPE = 0x1B;
+        public const int VK_BROWSER_BACK = 0xA6;
         public const int VK_I = 0x49;
         public const int VK_O = 0x4F;
 
+        public static bool IsKeyPhysicallyDown(int vKey)
+        {
+            return (GetAsyncKeyState(vKey) & 0x8000) != 0;
+        }
+
+        public static bool IsShiftPressed()
+        {
+            return IsKeyPhysicallyDown(VK_SHIFT);
+        }
+
         public static bool IsAltPressed()
         {
-            return (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+            return IsKeyPhysicallyDown(VK_MENU);
         }
 
         public static bool IsCtrlPressed()
         {
-            return (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-        }
-
-        public static bool ForceForegroundWindow(IntPtr target)
-        {
-            if (target == IntPtr.Zero) return false;
-            try
-            {
-                if (IsIconic(target)) ShowWindow(target, SW_RESTORE);
-                IntPtr fg = GetForegroundWindow();
-                uint fgPid;
-                uint fgThread = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out fgPid) : 0;
-                uint curThread = GetCurrentThreadId();
-                uint targetPid;
-                uint targetThread = GetWindowThreadProcessId(target, out targetPid);
-
-                bool attachedFg = false;
-                bool attachedTarget = false;
-                try
-                {
-                    if (fgThread != 0 && fgThread != curThread)
-                        attachedFg = AttachThreadInput(curThread, fgThread, true);
-                    if (targetThread != 0 && targetThread != curThread)
-                        attachedTarget = AttachThreadInput(curThread, targetThread, true);
-
-                    BringWindowToTop(target);
-                    SetForegroundWindow(target);
-                }
-                finally
-                {
-                    if (attachedTarget) AttachThreadInput(curThread, targetThread, false);
-                    if (attachedFg) AttachThreadInput(curThread, fgThread, false);
-                }
-                return true;
-            }
-            catch { return false; }
+            return IsKeyPhysicallyDown(VK_CONTROL);
         }
 
         public static void EnablePerMonitorDpiAwareness()
         {
+            try
+            {
+                // Prefer Per-Monitor v2 on Windows 10 1703+; fall back to Per-Monitor v1
+                if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return;
+            }
+            catch { }
             try { SetProcessDpiAwareness(2); } catch { }
         }
 
@@ -253,31 +285,79 @@ namespace OiApp
 
         public static void MoveWindowPixels(IntPtr hwnd, int x, int y, int width, int height, bool noActivate)
         {
+            MoveWindowPixels(hwnd, x, y, width, height, noActivate, true);
+        }
+
+        public static void MoveWindowPixels(IntPtr hwnd, int x, int y, int width, int height, bool noActivate, bool showWindow)
+        {
             if (hwnd == IntPtr.Zero) return;
-            uint flags = SWP_NOOWNERZORDER | SWP_SHOWWINDOW;
+            uint flags = SWP_NOOWNERZORDER;
+            if (showWindow) flags |= SWP_SHOWWINDOW;
             if (noActivate) flags |= SWP_NOACTIVATE;
             SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, flags);
         }
 
         public static IntPtr FindOrcaMainWindow()
         {
+            int pid;
+            return FindOrcaMainWindow(out pid);
+        }
+
+        public static IntPtr FindOrcaMainWindow(out int ownerPid)
+        {
+            ownerPid = 0;
+            IntPtr fallbackHwnd = IntPtr.Zero;
+            int fallbackPid = 0;
+            Process[] procs = null;
             try
             {
-                Process[] procs = Process.GetProcessesByName("Orca");
+                procs = Process.GetProcessesByName("Orca");
                 foreach (Process p in procs)
                 {
                     try
                     {
-                        if (p.MainWindowHandle != IntPtr.Zero)
+                        IntPtr h = p.MainWindowHandle;
+                        if (h != IntPtr.Zero)
                         {
-                            return p.MainWindowHandle;
+                            if (IsWindowVisible(h))
+                            {
+                                ownerPid = p.Id;
+                                return h;
+                            }
+                            if (fallbackHwnd == IntPtr.Zero)
+                            {
+                                fallbackHwnd = h;
+                                fallbackPid = p.Id;
+                            }
                         }
                     }
                     catch { }
                 }
             }
             catch { }
-            return IntPtr.Zero;
+            finally
+            {
+                if (procs != null)
+                {
+                    foreach (Process p in procs)
+                    {
+                        try { p.Dispose(); } catch { }
+                    }
+                }
+            }
+            ownerPid = fallbackPid;
+            return fallbackHwnd;
+        }
+
+        public static void PreAllowOrcaForeground()
+        {
+            try
+            {
+                int pid;
+                FindOrcaMainWindow(out pid);
+                if (pid != 0) AllowSetForegroundWindow(pid);
+            }
+            catch { }
         }
 
         public static bool IsOrcaForegroundAndVisible()
@@ -286,7 +366,7 @@ namespace OiApp
             {
                 IntPtr target = FindOrcaMainWindow();
                 if (target == IntPtr.Zero) return false;
-                if (IsIconic(target)) return false;
+                if (IsIconic(target) || !IsWindowVisible(target)) return false;
                 return GetForegroundWindow() == target;
             }
             catch
@@ -315,52 +395,85 @@ namespace OiApp
             }
         }
 
-        public static bool RaiseOrcaWindow()
+        private static void SendAltKeyUpUnlock()
         {
             try
             {
-                IntPtr target = FindOrcaMainWindow();
+                var inputs = new INPUT[1];
+                inputs[0].type = INPUT_KEYBOARD;
+                inputs[0].U.ki.wVk = (ushort)VK_MENU;
+                inputs[0].U.ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
+                SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT)));
+            }
+            catch { }
+        }
+
+        public static bool RaiseOrcaWindow()
+        {
+            bool result = false;
+            Action<Action> invoker = UiThreadInvoke;
+            if (invoker != null)
+            {
+                try
+                {
+                    invoker(() => { result = RaiseOrcaWindowOnCurrentThread(); });
+                    return result;
+                }
+                catch { }
+            }
+            return RaiseOrcaWindowOnCurrentThread();
+        }
+
+        private static bool RaiseOrcaWindowOnCurrentThread()
+        {
+            try
+            {
+                int targetPidInt;
+                IntPtr target = FindOrcaMainWindow(out targetPidInt);
                 if (target == IntPtr.Zero) return false;
 
                 if (IsIconic(target)) ShowWindow(target, SW_RESTORE);
+                else if (!IsWindowVisible(target)) ShowWindow(target, SW_SHOW);
 
                 IntPtr fg = GetForegroundWindow();
                 if (fg == target) return true;
 
-                uint targetPid;
-                GetWindowThreadProcessId(target, out targetPid);
-                if (targetPid != 0) AllowSetForegroundWindow((int)targetPid);
+                if (targetPidInt != 0) AllowSetForegroundWindow(targetPidInt);
 
-                // Atomic Z-order promotion above any non-topmost foreground app (e.g., Chrome)
+                // Step 1: Atomic Z-order promotion above any non-topmost foreground window (e.g., Chrome/Feishu)
                 SetWindowPos(target, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
                 SetWindowPos(target, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
                 BringWindowToTop(target);
                 SetForegroundWindow(target);
+                if (GetForegroundWindow() == target) return true;
 
+                // Step 2: Execute AttachThreadInput on the UI thread (guaranteed to have a Win32 message queue),
+                // attaching ONLY our UI thread to the current foreground thread (never linking Chrome & Orca together).
+                IntPtr curFg = GetForegroundWindow();
+                uint fgPid;
+                uint fgThread = curFg != IntPtr.Zero ? GetWindowThreadProcessId(curFg, out fgPid) : 0;
+                uint curThread = GetCurrentThreadId();
+                bool attached = false;
+                try
+                {
+                    if (fgThread != 0 && fgThread != curThread)
+                        attached = AttachThreadInput(curThread, fgThread, true);
+                    BringWindowToTop(target);
+                    SetForegroundWindow(target);
+                }
+                finally
+                {
+                    if (attached) AttachThreadInput(curThread, fgThread, false);
+                }
+                if (GetForegroundWindow() == target) return true;
+
+                // Step 3: Zero-side-effect Alt KEYUP unlock + SwitchToThisWindow fallback for strict Foreground Lock
+                SendAltKeyUpUnlock();
+                SetForegroundWindow(target);
                 if (GetForegroundWindow() != target)
                 {
-                    // Transfer keyboard focus cleanly by attaching ONLY current thread to foreground thread
-                    // (never attaching Chrome & Orca threads to each other).
-                    IntPtr curFg = GetForegroundWindow();
-                    uint fgPid;
-                    uint fgThread = curFg != IntPtr.Zero ? GetWindowThreadProcessId(curFg, out fgPid) : 0;
-                    uint curThread = GetCurrentThreadId();
-                    bool attached = false;
-                    try
-                    {
-                        if (fgThread != 0 && fgThread != curThread)
-                            attached = AttachThreadInput(curThread, fgThread, true);
-                        SetForegroundWindow(target);
-                        if (GetForegroundWindow() != target)
-                        {
-                            SwitchToThisWindow(target, true);
-                            SetForegroundWindow(target);
-                        }
-                    }
-                    finally
-                    {
-                        if (attached) AttachThreadInput(curThread, fgThread, false);
-                    }
+                    SwitchToThisWindow(target, true);
+                    SetForegroundWindow(target);
                 }
 
                 return GetForegroundWindow() == target;

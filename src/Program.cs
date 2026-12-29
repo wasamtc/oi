@@ -21,10 +21,11 @@ namespace OiApp
 
         private readonly List<IslandWindow> _windows = new List<IslandWindow>();
         private PanelWindow _panelWindow;
-        private TransitionShieldWindow _shieldWindow;
+        private TransitionShieldWindow _activeShield;
         private GlobalHotkeyMonitor _hotkeyMonitor;
         private readonly DispatcherTimer _pollTimer;
         private readonly DispatcherTimer _uiRefreshTimer;
+        private readonly DispatcherTimer _displayDebounceTimer;
         private WinForms.NotifyIcon _trayIcon;
         private Icon _trayDrawingIcon;
         private SnapshotState _latestSnapshot = new SnapshotState();
@@ -44,9 +45,16 @@ namespace OiApp
             Service.SnapshotUpdated += OnSnapshotUpdated;
             Service.AlertTriggered += OnAlertTriggered;
 
+            Win32Native.UiThreadInvoke = action =>
+            {
+                if (Application.Current != null && !Application.Current.Dispatcher.CheckAccess())
+                    Application.Current.Dispatcher.Invoke(action);
+                else
+                    action();
+            };
+
             _panelWindow = new PanelWindow(this);
-            _shieldWindow = new TransitionShieldWindow();
-            Service.EngageShieldHandler = EngageOrcaTransitionShield;
+            Service.EngageShieldFrameHandler = EngageOrcaTransitionShieldFrame;
             Service.ReleaseShieldHandler = ReleaseOrcaTransitionShield;
             _hotkeyMonitor = new GlobalHotkeyMonitor();
             _hotkeyMonitor.IsPanelOpenCheck = () => _panelWindow != null && _panelWindow.IsPanelOpen;
@@ -63,10 +71,19 @@ namespace OiApp
             SetupTrayIcon();
             RebuildMonitorWindows();
 
+            _displayDebounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
+            _displayDebounceTimer.Tick += (s, e) =>
+            {
+                _displayDebounceTimer.Stop();
+                RebuildMonitorWindows();
+            };
+
             SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
+            SystemEvents.SessionSwitch += OnSessionSwitch;
 
             _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(4000) };
-            _pollTimer.Tick += (s, e) => Service.TriggerPollNow();
+            _pollTimer.Tick += (s, e) => Service.TriggerPollNow(false);
             _pollTimer.Start();
 
             _uiRefreshTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
@@ -76,7 +93,7 @@ namespace OiApp
             };
             _uiRefreshTimer.Start();
 
-            Service.TriggerPollNow();
+            Service.TriggerPollNow(true);
         }
 
         private void SetupTrayIcon()
@@ -116,7 +133,7 @@ namespace OiApp
             menu.Items.Add(_miMute);
             menu.Items.Add(_miAutoStart);
             menu.Items.Add(new WinForms.ToolStripMenuItem("清空已完成列表", null, (s, e) => Service.ClearAllDoneItems(_latestSnapshot.Items)));
-            menu.Items.Add(new WinForms.ToolStripMenuItem("立即刷新", null, (s, e) => Service.TriggerPollNow()));
+            menu.Items.Add(new WinForms.ToolStripMenuItem("立即刷新", null, (s, e) => Service.TriggerPollNow(true)));
             menu.Items.Add(new WinForms.ToolStripSeparator());
             menu.Items.Add(new WinForms.ToolStripMenuItem("退出 oi", null, (s, e) => ExitApp()));
 
@@ -169,8 +186,50 @@ namespace OiApp
             if (Application.Current == null) return;
             Application.Current.Dispatcher.BeginInvoke(new Action(() =>
             {
-                RebuildMonitorWindows();
+                if (_displayDebounceTimer != null)
+                {
+                    _displayDebounceTimer.Stop();
+                    _displayDebounceTimer.Start();
+                }
             }));
+        }
+
+        private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (e.Mode != PowerModes.Resume || Application.Current == null) return;
+            Application.Current.Dispatcher.BeginInvoke(new Action(() => RecoverAfterWakeOrUnlock()));
+        }
+
+        private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
+        {
+            if (Application.Current == null) return;
+            if (e.Reason == SessionSwitchReason.SessionUnlock ||
+                e.Reason == SessionSwitchReason.SessionLogon ||
+                e.Reason == SessionSwitchReason.ConsoleConnect ||
+                e.Reason == SessionSwitchReason.RemoteConnect)
+            {
+                Application.Current.Dispatcher.BeginInvoke(new Action(() => RecoverAfterWakeOrUnlock()));
+            }
+            else if (e.Reason == SessionSwitchReason.SessionLock)
+            {
+                if (_hotkeyMonitor != null) _hotkeyMonitor.ResetState();
+            }
+        }
+
+        private void RecoverAfterWakeOrUnlock()
+        {
+            if (_hotkeyMonitor != null) _hotkeyMonitor.ResetState();
+            foreach (var w in _windows)
+            {
+                try
+                {
+                    IntPtr h = new WindowInteropHelper(w).Handle;
+                    if (h != IntPtr.Zero) Win32Native.PromoteTopmostNoActivate(h);
+                    w.RepositionWindow();
+                }
+                catch { }
+            }
+            Service.TriggerPollNow(true);
         }
 
         private void OnExpandChordPressed()
@@ -210,14 +269,19 @@ namespace OiApp
             return null;
         }
 
-        public bool EngageOrcaTransitionShield(IntPtr orcaHwnd)
+        public bool EngageOrcaTransitionShieldFrame(CapturedWindowFrame frame)
         {
-            if (_shieldWindow == null || Application.Current == null) return false;
+            if (frame == null || Application.Current == null) return false;
             try
             {
                 bool result = false;
                 Action work = () =>
                 {
+                    if (_activeShield != null)
+                    {
+                        _activeShield.CloseImmediate();
+                        _activeShield = null;
+                    }
                     var keepAbove = new List<IntPtr>();
                     foreach (var w in _windows)
                     {
@@ -237,7 +301,20 @@ namespace OiApp
                         }
                         catch { }
                     }
-                    result = _shieldWindow.EngageForWindow(orcaHwnd, keepAbove);
+                    var shield = new TransitionShieldWindow();
+                    shield.Closed += (s, e) =>
+                    {
+                        if (ReferenceEquals(_activeShield, shield)) _activeShield = null;
+                    };
+                    if (shield.ShowCapturedFrame(frame, keepAbove))
+                    {
+                        _activeShield = shield;
+                        result = true;
+                    }
+                    else
+                    {
+                        shield.CloseImmediate();
+                    }
                 };
 
                 if (Application.Current.Dispatcher.CheckAccess())
@@ -255,12 +332,12 @@ namespace OiApp
 
         public void ReleaseOrcaTransitionShield()
         {
-            if (_shieldWindow == null || Application.Current == null) return;
+            if (Application.Current == null) return;
             try
             {
                 Application.Current.Dispatcher.BeginInvoke(new Action(() =>
                 {
-                    if (_shieldWindow != null) _shieldWindow.ReleaseCrossfade();
+                    if (_activeShield != null) _activeShield.ReleaseCrossfade();
                 }));
             }
             catch { }
@@ -409,7 +486,11 @@ namespace OiApp
 
         public void Dispose()
         {
+            Win32Native.UiThreadInvoke = null;
             SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+            SystemEvents.SessionSwitch -= OnSessionSwitch;
+            if (_displayDebounceTimer != null) _displayDebounceTimer.Stop();
             if (_pollTimer != null) _pollTimer.Stop();
             if (_uiRefreshTimer != null) _uiRefreshTimer.Stop();
             if (_hotkeyMonitor != null)
@@ -422,10 +503,10 @@ namespace OiApp
                 try { _panelWindow.Close(); } catch { }
                 _panelWindow = null;
             }
-            if (_shieldWindow != null)
+            if (_activeShield != null)
             {
-                try { _shieldWindow.Close(); } catch { }
-                _shieldWindow = null;
+                try { _activeShield.CloseImmediate(); } catch { }
+                _activeShield = null;
             }
             foreach (var w in _windows)
             {
@@ -435,6 +516,7 @@ namespace OiApp
             if (_trayIcon != null)
             {
                 _trayIcon.Visible = false;
+                try { if (_trayIcon.ContextMenuStrip != null) _trayIcon.ContextMenuStrip.Dispose(); } catch { }
                 _trayIcon.Dispose();
                 _trayIcon = null;
             }
@@ -469,7 +551,17 @@ namespace OiApp
                 }
 
                 IntPtr hIcon = bmp.GetHicon();
-                return Icon.FromHandle(hIcon);
+                try
+                {
+                    using (var raw = Icon.FromHandle(hIcon))
+                    {
+                        return (Icon)raw.Clone();
+                    }
+                }
+                finally
+                {
+                    Win32Native.DestroyIcon(hIcon);
+                }
             }
         }
 
@@ -508,6 +600,16 @@ namespace OiApp
             };
 
             IslandManager manager = null;
+            app.DispatcherUnhandledException += (s, e) =>
+            {
+                try { OrcaService.Log("UI unhandled exception: " + e.Exception); } catch { }
+                try { if (manager != null) manager.Dispose(); } catch { }
+            };
+            AppDomain.CurrentDomain.UnhandledException += (s, e) =>
+            {
+                try { OrcaService.Log("Domain unhandled exception: " + e.ExceptionObject); } catch { }
+                try { if (manager != null) manager.Dispose(); } catch { }
+            };
             app.Startup += (s, e) =>
             {
                 manager = new IslandManager();
